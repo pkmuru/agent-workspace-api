@@ -19,6 +19,7 @@ database:
   name: agent_workspace
   user: agent_workspace
   ssl_mode: prefer       # Azure Database for PostgreSQL: require
+  schema_name: staat     # the schema that holds the app's tables (see sql/schema.sql)
 
 # Origins of the web app that may call this API from the browser.
 cors_origins:

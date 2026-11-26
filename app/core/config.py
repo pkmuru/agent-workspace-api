@@ -49,6 +49,8 @@ class DatabaseSettings(BaseModel):
     name: NonEmpty
     user: NonEmpty
     ssl_mode: Literal["disable", "prefer", "require", "verify-ca", "verify-full"]
+    # A plain lowercase name: it goes unquoted into the connection's search_path.
+    schema_name: Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]*$", max_length=63)]
 
 
 class Settings(BaseSettings):

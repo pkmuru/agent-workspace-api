@@ -65,6 +65,7 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `entra.required_scope` | The scope every token must carry: the one the web app asks for (`api://<client_id>/access_as_user` → `access_as_user`) |
 | `database.host`, `.port`, `.name`, `.user` | The PostgreSQL server |
 | `database.ssl_mode` | `prefer`; `require` for Azure Database for PostgreSQL |
+| `database.schema_name` | The schema with the app's tables (`staat`); the app's only search path |
 | `cors_origins` | List of the web app's origins |
 | `DATABASE_PASSWORD` | Credential: environment variable (or `.env`) only |
 | `ENTRA_CLIENT_SECRET` | Credential, optional: only to [call another API for the user](#calling-another-api-for-the-user-on-behalf-of) |
@@ -230,11 +231,19 @@ Commit `pyproject.toml` and `uv.lock` together.
 
 ## Database tables
 
+The tables live in their own schema, `database.schema_name` (`staat`), not in `public`.
+`sql/schema.sql` names no schema; the search path decides where its tables go:
+
 ```bash
-psql "postgresql://<user>@<host>:5432/<database>?sslmode=require" -f sql/schema.sql
+DB="postgresql://<user>@<host>:5432/<database>?sslmode=require"
+psql "$DB" -c 'CREATE SCHEMA IF NOT EXISTS staat'
+PGOPTIONS='-csearch_path=staat' psql "$DB" -f sql/schema.sql
 ```
 
-or open `sql/schema.sql` in any SQL tool (pgAdmin, DBeaver, Azure Data Studio) and run it.
+In a SQL tool (pgAdmin, DBeaver, Azure Data Studio), run `CREATE SCHEMA IF NOT EXISTS staat;
+SET search_path = staat;` first, then `sql/schema.sql` in the same session.
+If the app connects as a different user from the one that made the tables, that user needs
+`GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on the two tables.
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
 `app/models.py`. The tests create their tables from `sql/schema.sql`, so a broken file fails

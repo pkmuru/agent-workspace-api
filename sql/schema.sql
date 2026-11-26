@@ -1,8 +1,13 @@
 -- The tables of agent-workspace-api (PostgreSQL 13 or newer).
 --
--- The app never creates or changes tables. Run this file once per database, as a user that
--- may create tables:
+-- The app never creates or changes tables. The tables go into the schema named by
+-- database.schema_name in config.yaml (staat); this file names no schema, so whoever runs it
+-- picks the schema with the search path. Once per database, as a user that may create tables:
+--     psql "postgresql://<user>@<host>:5432/<database>?sslmode=require" \
+--          -c 'CREATE SCHEMA IF NOT EXISTS staat'
+--     PGOPTIONS='-csearch_path=staat' \
 --     psql "postgresql://<user>@<host>:5432/<database>?sslmode=require" -f sql/schema.sql
+-- Without the search path the tables would land in "public", where the app does not look.
 -- Running it again changes nothing (IF NOT EXISTS). A later change to a table is a new,
 -- reviewed SQL statement, run by hand or by the DBA; then update app/models.py to match.
 

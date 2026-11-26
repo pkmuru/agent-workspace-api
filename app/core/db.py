@@ -14,7 +14,12 @@ DATABASE_URL = URL.create(
     host=settings.database.host,
     port=settings.database.port,
     database=settings.database.name,
-    query={"sslmode": settings.database.ssl_mode},
+    query={
+        "sslmode": settings.database.ssl_mode,
+        # The app's tables are in this schema, and only it is on the search path: the queries
+        # name tables without a schema (app/models.py), so they find exactly these.
+        "options": f"-csearch_path={settings.database.schema_name}",
+    },
 )
 
 # Connecting is lazy: the app starts even when the database is down (see /readyz).

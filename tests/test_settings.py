@@ -24,6 +24,7 @@ database:
   name: app
   user: app
   ssl_mode: prefer
+  schema_name: staat
 cors_origins:
   - http://localhost:5173
 """
@@ -93,6 +94,9 @@ def test_the_password_is_required(tmp_path, monkeypatch):
         ("cors_origins: ['']\n", "cors_origins.0"),
         ("database:\n  ssl_mode: required\n", "database.ssl_mode"),  # not a valid value
         ("database:\n  ssl_mod: require\n", "database.ssl_mod"),  # misspelt key
+        ("database:\n  schema_name: ''\n", "database.schema_name"),
+        ("database:\n  schema_name: 'staat,public'\n", "database.schema_name"),  # one schema
+        ("database:\n  schema_name: Staat\n", "database.schema_name"),  # would need quoting
         ("databse:\n  host: x\n", "databse"),  # misspelt section
     ],
 )
@@ -104,3 +108,7 @@ def test_wrong_settings_stop_the_start(tmp_path, prod, error):
 def test_the_database_url_uses_psycopg_and_hides_the_password():
     assert DATABASE_URL.drivername == "postgresql+psycopg"
     assert "nothing" not in str(DATABASE_URL)  # the tests' password (conftest.py)
+
+
+def test_the_database_url_puts_only_the_app_schema_on_the_search_path():
+    assert DATABASE_URL.query["options"] == "-csearch_path=staat"  # config.yaml
