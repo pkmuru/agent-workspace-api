@@ -1,0 +1,25 @@
+# Settings for every environment. config.<APP_ENV>.yaml changes single values of this file:
+# APP_ENV=dev (the default) reads config.dev.yaml, APP_ENV=prod reads config.prod.yaml.
+#
+# No passwords here: DATABASE_PASSWORD is an environment variable (locally in .env, in Azure an
+# app setting). The app refuses to start while a value is missing, empty or misspelt.
+
+# Microsoft Entra ID: the tenant, and the audience(s) of THIS API's app registration.
+# A token issued for another API (for example the Agent Server) is refused.
+entra:
+  tenant_id: ""          # Directory (tenant) id
+  client_id: ""          # Application (client) id of THIS API's app registration
+  api_audience: []       # e.g. ["api://<api-client-id>", "<api-client-id>"]
+  required_scope: access_as_user   # the scope the web app asks for: api://<client_id>/access_as_user
+
+# PostgreSQL 13 or newer.
+database:
+  host: localhost
+  port: 5432
+  name: agent_workspace
+  user: agent_workspace
+  ssl_mode: prefer       # Azure Database for PostgreSQL: require
+
+# Origins of the web app that may call this API from the browser.
+cors_origins:
+  - http://localhost:5173

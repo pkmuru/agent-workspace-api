@@ -1,5 +1,8 @@
-"""The Entra token check, with tokens signed by a key made here instead of Entra's."""
+"""The Entra token check, with tokens signed by a key made here instead of Entra's, and the
+on-behalf-of token for other APIs, with a stand-in for MSAL."""
 
+import asyncio
+import base64
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -7,13 +10,15 @@ from typing import Any
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.core import security
 from app.core.config import settings
+from app.core.security import CurrentUser
 
-TENANT = settings.entra_tenant_id
-AUDIENCE = settings.entra_api_audience[0]
+TENANT = settings.entra.tenant_id
+AUDIENCE = settings.entra.api_audience[0]
 V2_ISSUER = f"https://login.microsoftonline.com/{TENANT}/v2.0"
 V1_ISSUER = f"https://sts.windows.net/{TENANT}/"
 
@@ -91,11 +96,68 @@ def test_refuses_an_unsigned_token(anonymous, tenant_key):
     assert call(anonymous, f"Bearer {unsigned}").status_code == 401
 
 
-def test_a_required_scope_must_be_in_the_token(anonymous, tenant_key, monkeypatch):
-    monkeypatch.setattr(settings, "entra_required_scope", "access_as_user")
+def test_the_token_must_carry_this_apis_scope(anonymous, tenant_key):
     assert call(anonymous, f"Bearer {token(tenant_key)}").status_code == 200
     assert call(anonymous, f"Bearer {token(tenant_key, scp='openid access_as_user')}").status_code == 200
+    # Another scope, or none: an app-only token (a service, no user) has roles instead of scp.
     for scp in ("other_scope", None):
-        response = call(anonymous, f"Bearer {token(tenant_key, scp=scp)}")
+        response = call(anonymous, f"Bearer {token(tenant_key, scp=scp, roles=['Reader'])}")
         assert response.status_code == 403
         assert response.json() == {"detail": "Missing required scope"}
+
+
+# ---- On-behalf-of tokens (MSAL is replaced, so nothing goes to Entra) ------------------------
+
+USER = CurrentUser(id="oid-1", name="Anna", access_token="incoming-token")
+GRAPH = ["https://graph.microsoft.com/User.Read"]
+
+
+class FakeMsal:
+    """Stands in for msal.ConfidentialClientApplication; answers with `response`."""
+
+    def __init__(self, response: dict[str, str]) -> None:
+        self.response = response
+        self.asked: list[tuple[str, list[str]]] = []
+
+    def acquire_token_on_behalf_of(self, user_assertion: str, scopes: list[str]) -> dict[str, str]:
+        self.asked.append((user_assertion, scopes))
+        return self.response
+
+
+def test_on_behalf_of_exchanges_the_users_token(monkeypatch):
+    msal = FakeMsal({"access_token": "graph-token"})
+    monkeypatch.setattr(security, "msal_app", lambda: msal)
+    assert asyncio.run(security.token_on_behalf_of(USER, GRAPH)) == "graph-token"
+    assert msal.asked == [("incoming-token", GRAPH)]
+
+
+def test_on_behalf_of_failure_is_a_502_without_details(monkeypatch):
+    msal = FakeMsal({"error": "invalid_grant", "error_description": "AADSTS65001: consent missing"})
+    monkeypatch.setattr(security, "msal_app", lambda: msal)
+    with pytest.raises(HTTPException) as failure:
+        asyncio.run(security.token_on_behalf_of(USER, GRAPH))
+    assert failure.value.status_code == 502
+    assert "AADSTS" not in failure.value.detail
+
+
+def test_conditional_access_goes_back_to_the_web_app_as_a_claims_challenge(monkeypatch):
+    claims = '{"access_token":{"polids":{"essential":true,"values":["policy-1"]}}}'
+    msal = FakeMsal(
+        {"error": "interaction_required", "error_description": "AADSTS50076: MFA", "claims": claims}
+    )
+    monkeypatch.setattr(security, "msal_app", lambda: msal)
+    with pytest.raises(HTTPException) as failure:
+        asyncio.run(security.token_on_behalf_of(USER, GRAPH))
+    assert failure.value.status_code == 401
+    challenge = (failure.value.headers or {})["WWW-Authenticate"]
+    assert challenge.startswith('Bearer error="insufficient_claims", claims="')
+    assert base64.b64decode(challenge.split('claims="')[1].rstrip('"')).decode() == claims
+
+
+def test_on_behalf_of_needs_the_client_secret():
+    with pytest.raises(RuntimeError, match="ENTRA_CLIENT_SECRET"):
+        security.msal_app()
+
+
+def test_the_users_token_is_never_shown():
+    assert "incoming-token" not in repr(USER)

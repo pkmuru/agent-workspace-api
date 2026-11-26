@@ -16,12 +16,11 @@ WORKDIR /app
 # Run as non-root
 RUN useradd --system --no-create-home app
 COPY --from=build /app/.venv /app/.venv
-COPY alembic.ini ./
-COPY migrations ./migrations
+COPY config*.yaml ./
 COPY app ./app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
 USER app
 EXPOSE 8000
-# Configuration comes from the environment (see .env.example).
-# Migrations are a separate step with the same image:  alembic upgrade head
+# Settings: config.yaml and config.<APP_ENV>.yaml; DATABASE_PASSWORD from the environment.
+# The tables are created once with sql/schema.sql (see README), not by the image.
 CMD ["fastapi", "run", "app/main.py", "--port", "8000"]

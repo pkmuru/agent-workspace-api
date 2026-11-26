@@ -1,0 +1,6 @@
+# Development (APP_ENV=dev, the default). Only what differs from config.yaml, for example:
+#
+# database:
+#   host: my-dev-server.example
+#
+# The password goes in .env.

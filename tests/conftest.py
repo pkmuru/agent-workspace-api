@@ -5,8 +5,8 @@ these fixtures (they all set up that same app):
 
 - `anonymous`    the real token check; the database cannot be reached
 - `no_database`  signed in as a test user; the database cannot be reached
-- `api`          signed in as a test user, on a freshly migrated database schema of its own.
-                 Needs TEST_DATABASE_URL (see README) and is skipped without it.
+- `api`          signed in as a test user, on a fresh database schema of its own, made by
+                 sql/schema.sql in a PostgreSQL that the tests start themselves.
 """
 
 import os
@@ -17,20 +17,15 @@ from typing import Annotated
 
 import pytest
 
-# The app reads its settings when it is imported, so the tests' values are set before the
-# imports below. They win over a local .env file. Nothing listens on port 1, so the tests can
-# never reach a real database by accident.
-os.environ["ENTRA_TENANT_ID"] = "11111111-1111-1111-1111-111111111111"
-os.environ["ENTRA_API_AUDIENCE"] = "api://agent-workspace-api"
-os.environ["ENTRA_REQUIRED_SCOPE"] = ""
-os.environ["DATABASE_URL"] = "postgresql://nobody:nothing@127.0.0.1:1/none"
-os.environ["CORS_ORIGINS"] = "http://localhost:5173"
+# The app reads its settings when it is imported, so these are set before the imports below:
+# the tests' settings are config.test.yaml, and the password wins over a local .env.
+os.environ["APP_ENV"] = "test"
+os.environ["DATABASE_PASSWORD"] = "nothing"
 
-from alembic import command
-from alembic.config import Config
+import pixeltable_pgserver
 from fastapi import Header
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, make_url, text
+from sqlalchemy import URL, create_engine, make_url, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -39,13 +34,12 @@ from app.core.db import get_session
 from app.core.security import CurrentUser
 from app.main import app
 
-TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
-MIGRATIONS = Path(__file__).parent.parent / "migrations"
+SCHEMA_SQL = Path(__file__).parent.parent / "sql" / "schema.sql"
 
 
 def fake_user(x_test_user: Annotated[str, Header()] = "anna") -> CurrentUser:
     """Stands in for the Entra token check; a test picks the user with the X-Test-User header."""
-    return CurrentUser(id=x_test_user, name=x_test_user.title())
+    return CurrentUser(id=x_test_user, name=x_test_user.title(), access_token="test-token")
 
 
 @pytest.fixture(autouse=True)
@@ -70,13 +64,21 @@ def no_database() -> Iterator[TestClient]:
         yield client
 
 
-@pytest.fixture
-def api() -> Iterator[TestClient]:
-    """Signed in, on a freshly migrated schema of its own."""
-    if not TEST_DATABASE_URL:
-        pytest.skip("Set TEST_DATABASE_URL to a PostgreSQL database to run the database tests")
+@pytest.fixture(scope="session")
+def database(tmp_path_factory: pytest.TempPathFactory) -> Iterator[URL]:
+    """A real PostgreSQL, started once for the whole test run and deleted afterwards.
 
-    url = make_url(TEST_DATABASE_URL).set(drivername="postgresql+psycopg")
+    pixeltable-pgserver (a dev dependency) brings the PostgreSQL programs inside the Python
+    package: no Docker and nothing to install. The first start takes a few seconds.
+    """
+    with pixeltable_pgserver.get_server(tmp_path_factory.mktemp("pgdata"), cleanup_mode="delete") as server:
+        yield make_url(server.get_uri()).set(drivername="postgresql+psycopg")
+
+
+@pytest.fixture
+def api(database: URL) -> Iterator[TestClient]:
+    """Signed in, on a schema of its own, made by sql/schema.sql."""
+    url = database
     schema = f"test_{uuid.uuid4().hex[:12]}"
     # Only the test schema is on the search path, so nothing here can touch tables in "public".
     schema_url = url.update_query_dict({"options": f"-csearch_path={schema}"})
@@ -85,7 +87,7 @@ def api() -> Iterator[TestClient]:
     with admin.connect() as connection:
         connection.execute(text(f'CREATE SCHEMA "{schema}"'))
     try:
-        migrate(schema_url.render_as_string(hide_password=False))
+        create_tables(schema_url)
 
         # NullPool: a connection per request, so none is shared between the test's event loops.
         test_engine = create_async_engine(schema_url, poolclass=NullPool)
@@ -104,12 +106,9 @@ def api() -> Iterator[TestClient]:
         admin.dispose()
 
 
-def migrate(database_url: str) -> None:
-    """`alembic upgrade head` on this database, so the tests also cover the migrations."""
-    config = Config()
-    config.set_main_option("script_location", str(MIGRATIONS))
-    engine = create_engine(database_url)
+def create_tables(url: URL) -> None:
+    """Runs sql/schema.sql, as you would with psql, so the tests also cover that file."""
+    engine = create_engine(url)
     with engine.begin() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+        connection.exec_driver_sql(SCHEMA_SQL.read_text())
     engine.dispose()

@@ -1,49 +1,41 @@
-"""Database tables. Schema changes go through an Alembic migration (migrations/versions)."""
+"""The database tables, as SQLAlchemy classes for the queries to use.
+
+The tables themselves are created by sql/schema.sql, which also holds the constraints and
+indexes. These classes only name the columns and their Python types; when sql/schema.sql
+changes, change them to match.
+"""
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, MetaData, String, Text, func, text
+from sqlalchemy import DateTime, FetchedValue
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class Base(DeclarativeBase):
-    # Predictable constraint names, so later migrations can refer to them.
-    metadata = MetaData(
-        naming_convention={
-            "ix": "ix_%(column_0_label)s",
-            "uq": "uq_%(table_name)s_%(column_0_name)s",
-            "ck": "ck_%(table_name)s_%(constraint_name)s",
-            "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
-            "pk": "pk_%(table_name)s",
-        }
-    )
+    pass
 
 
 class Project(Base):
     """A user's group of chats. `owner` is the user's Entra object id."""
 
     __tablename__ = "projects"
-    __table_args__ = (CheckConstraint("length(name) >= 1", name="name_not_empty"),)
 
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=text("gen_random_uuid()"))
-    owner: Mapped[str] = mapped_column(Text)
-    name: Mapped[str] = mapped_column(String(80))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
-# A user cannot have two projects with the same name, ignoring case.
-Index("uq_projects_owner_lower_name", Project.owner, func.lower(Project.name), unique=True)
+    # FetchedValue: the database fills it in (gen_random_uuid() in sql/schema.sql).
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=FetchedValue())
+    owner: Mapped[str]
+    name: Mapped[str]
+    # timestamptz in PostgreSQL: a point in time, with its time zone.
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class ProjectThread(Base):
-    """Which chat is in which project. The chat itself lives on the Agent Server; only its
-    thread id is kept here. The primary key makes a chat belong to at most one project."""
+    """Which chat (thread id on the Agent Server) is in which project; at most one per chat."""
 
     __tablename__ = "project_threads"
 
-    owner: Mapped[str] = mapped_column(Text, primary_key=True)
-    thread_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    owner: Mapped[str] = mapped_column(primary_key=True)
+    thread_id: Mapped[str] = mapped_column(primary_key=True)
+    project_id: Mapped[uuid.UUID]
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

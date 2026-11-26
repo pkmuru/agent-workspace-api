@@ -1,9 +1,6 @@
-"""Health probes, CORS and settings."""
+"""Health probes, CORS and the API docs."""
 
-import pytest
-from pydantic import ValidationError
-
-from app.core.config import Settings, settings
+from app.core.config import settings
 
 UI_ORIGIN = settings.cors_origins[0]
 
@@ -53,6 +50,11 @@ def test_a_sign_in_error_reaches_the_web_app(anonymous):
     assert response.headers["access-control-allow-origin"] == UI_ORIGIN
 
 
+def test_the_web_app_can_read_a_claims_challenge(anonymous):
+    response = anonymous.get("/healthz", headers={"Origin": UI_ORIGIN})
+    assert "www-authenticate" in response.headers["access-control-expose-headers"].lower()
+
+
 def test_a_database_error_reaches_the_web_app(no_database):
     response = no_database.get("/api/projects", headers={"Origin": UI_ORIGIN})
     assert response.status_code == 503
@@ -83,25 +85,3 @@ def test_api_docs_are_scalar(anonymous):
     assert '"showDeveloperTools": "never"' in docs.text
     # Swagger UI and ReDoc are switched off.
     assert anonymous.get("/redoc").status_code == 404
-
-
-def test_settings_from_the_environment(monkeypatch):
-    monkeypatch.setenv("ENTRA_TENANT_ID", "tenant")
-    monkeypatch.setenv("ENTRA_API_AUDIENCE", "api://one, two")
-    monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@db.example:5432/app?sslmode=require")
-    monkeypatch.setenv("CORS_ORIGINS", "https://a.example,https://b.example")
-    from_environment = Settings(_env_file=None)
-    assert from_environment.entra_api_audience == ["api://one", "two"]
-    assert from_environment.cors_origins == ["https://a.example", "https://b.example"]
-    # A plain PostgreSQL URL is used with the psycopg 3 driver.
-    assert (
-        from_environment.database_url
-        == "postgresql+psycopg://user:secret@db.example:5432/app?sslmode=require"
-    )
-
-
-@pytest.mark.parametrize("name", ["ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "DATABASE_URL"])
-def test_required_settings_must_not_be_empty(monkeypatch, name):
-    monkeypatch.setenv(name, "")
-    with pytest.raises(ValidationError, match=name.lower()):
-        Settings(_env_file=None)

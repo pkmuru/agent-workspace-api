@@ -38,6 +38,8 @@ app.add_middleware(
     allow_origins=settings.cors_origins,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
+    # Lets the web app read a claims challenge (see token_on_behalf_of in app/core/security.py).
+    expose_headers=["WWW-Authenticate"],
 )
 
 

@@ -1,4 +1,4 @@
-"""Projects API against a real PostgreSQL (the `api` fixture; skipped without TEST_DATABASE_URL)."""
+"""Projects API against a real PostgreSQL (the `api` fixture, see conftest.py)."""
 
 import uuid
 

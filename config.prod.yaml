@@ -1,0 +1,9 @@
+# Production (APP_ENV=prod, an app setting in Azure App Service). Only what differs from
+# config.yaml. DATABASE_PASSWORD is an app setting, never in this file.
+
+database:
+  host: ""               # e.g. <server>.postgres.database.azure.com
+  ssl_mode: require
+
+cors_origins:
+  - ""                   # the web app's address, e.g. https://workspace.example.com

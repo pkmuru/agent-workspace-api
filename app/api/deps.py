@@ -33,11 +33,12 @@ def get_current_user(credentials: Annotated[HTTPAuthorizationCredentials, Depend
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    required_scope = settings.entra_required_scope
-    if required_scope and required_scope not in str(claims.get("scp", "")).split():
+    # The token must carry this API's scope: the user let the web app call this API for them.
+    # A token without it (for example an app-only token from another service) is refused.
+    if settings.entra.required_scope not in str(claims.get("scp", "")).split():
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing required scope")
 
-    return CurrentUser(id=claims["oid"], name=claims.get("name", ""))
+    return CurrentUser(id=claims["oid"], name=claims.get("name", ""), access_token=credentials.credentials)
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]

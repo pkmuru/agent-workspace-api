@@ -2,13 +2,24 @@
 
 from collections.abc import AsyncGenerator
 
+from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.core.config import settings
+from app.core.config import credentials, settings
+
+DATABASE_URL = URL.create(
+    "postgresql+psycopg",  # psycopg 3, the PostgreSQL driver
+    username=settings.database.user,
+    password=credentials.database_password.get_secret_value(),
+    host=settings.database.host,
+    port=settings.database.port,
+    database=settings.database.name,
+    query={"sslmode": settings.database.ssl_mode},
+)
 
 # Connecting is lazy: the app starts even when the database is down (see /readyz).
 # pool_pre_ping replaces connections that the database or a firewall has closed.
-engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
 
 
 async def get_session() -> AsyncGenerator[AsyncSession]:

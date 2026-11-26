@@ -8,19 +8,24 @@ dependencies = [
     # `fastapi dev` and `fastapi run`, without the FastAPI Cloud deploy tool (we deploy ourselves).
     "fastapi[standard-no-fastapi-cloud-cli]>=0.165",
     "pydantic>=2.11",
-    "pydantic-settings>=2.16",
+    # Settings from config.yaml and config.<APP_ENV>.yaml; credentials from the environment or .env.
+    "pydantic-settings[yaml]>=2.16",
     "sqlalchemy[asyncio]>=2.1",
-    # One PostgreSQL driver for the async app and for Alembic.
+    # The PostgreSQL driver (psycopg 3); "binary" brings its compiled part, so no system library is needed.
     "psycopg[binary]>=3.3",
-    "alembic>=1.20",
+    # Checks the Entra access tokens this API receives.
     "pyjwt[crypto]>=2.15",
     # The API docs page (/docs).
     "scalar-fastapi>=1.11",
+    # Tokens for other APIs on the user's behalf (on-behalf-of flow); Microsoft's official library.
+    "msal>=1.39",
 ]
 
 [dependency-groups]
-# Tools for development only: `uv sync` installs them, the Docker image does not.
+# Tools for development only: `uv sync` installs them; the deploy zip and the Docker image do not.
 dev = [
+    # A real PostgreSQL inside a Python package, which the tests start themselves (no Docker).
+    "pixeltable-pgserver>=0.7.2",
     "pytest>=9.2",
     "ruff>=0.17",
     "ty>=0.0.111",
@@ -52,7 +57,7 @@ select = [
     "B",     # likely bugs (flake8-bugbear)
     "C4",    # simpler comprehensions
     "SIM",   # simpler code
-    "RUF",   # Ruff's own rules
+    "RUF",   # Ruffs own rules
     "S",     # security (flake8-bandit)
     "DTZ",   # dates and times without a time zone
     "T20",   # print() left in the code: use logging
@@ -62,8 +67,9 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]           # tests use assert
+"tests/**" = ["S101", "S105", "S106"]  # tests use assert, and fake passwords and tokens
 "tests/conftest.py" = ["E402"]  # sets the environment before it imports the app
+"scripts/**" = ["S603", "T20"]  # build scripts run uv and print what they made
 
 [tool.ty.terminal]
 # A warning (for example a deprecated call) fails the check too.
