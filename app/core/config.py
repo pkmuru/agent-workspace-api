@@ -1,7 +1,5 @@
 """Settings, read from the environment (and `.env` in development)."""
 
-from __future__ import annotations
-
 from typing import Annotated
 
 from pydantic import BeforeValidator, Field, field_validator
@@ -38,3 +36,7 @@ class Settings(BaseSettings):
             if url.startswith(prefix):
                 return "postgresql+psycopg://" + url.removeprefix(prefix)
         return url
+
+
+# Read once, when the app starts. A missing required value stops the start with a clear error.
+settings = Settings()

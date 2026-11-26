@@ -1,7 +1,5 @@
 """Probes for the platform (no sign-in): is the process up, and can it serve requests."""
 
-from __future__ import annotations
-
 from fastapi import APIRouter
 from sqlalchemy import text
 
@@ -11,7 +9,7 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/healthz")
-def alive() -> dict[str, str]:
+async def alive() -> dict[str, str]:
     """Liveness: the process answers."""
     return {"status": "ok"}
 

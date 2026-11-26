@@ -1,7 +1,5 @@
 """People search (no database involved)."""
 
-from __future__ import annotations
-
 
 def test_finds_people_by_any_of_their_fields(no_database):
     response = no_database.get("/api/people", params={"q": "anna"})

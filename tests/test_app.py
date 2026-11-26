@@ -1,12 +1,11 @@
 """Health probes, CORS and settings."""
 
-from __future__ import annotations
-
 import pytest
-from conftest import UI_ORIGIN, make_settings
 from pydantic import ValidationError
 
-from app.core.config import Settings
+from app.core.config import Settings, settings
+
+UI_ORIGIN = settings.cors_origins[0]
 
 
 def test_liveness_needs_neither_a_token_nor_a_database(anonymous):
@@ -15,11 +14,14 @@ def test_liveness_needs_neither_a_token_nor_a_database(anonymous):
     assert response.json() == {"status": "ok"}
 
 
-def test_readiness_follows_the_database(anonymous, api):
+def test_ready_when_the_database_answers(api):
     assert api.get("/readyz").json() == {"status": "ok"}
-    down = anonymous.get("/readyz")
-    assert down.status_code == 503
-    assert down.json() == {"detail": "The database is unavailable."}
+
+
+def test_not_ready_without_the_database(anonymous):
+    response = anonymous.get("/readyz")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "The database is unavailable."}
 
 
 def test_the_web_app_may_call_from_its_origin(anonymous):
@@ -44,13 +46,17 @@ def test_the_web_app_may_call_from_its_origin(anonymous):
     assert "access-control-allow-origin" not in elsewhere.headers
 
 
-def test_errors_reach_the_web_app_too(anonymous, no_database):
-    """The browser hides a response without the CORS header, so errors need it as well."""
-    for response in (
-        anonymous.get("/api/projects", headers={"Origin": UI_ORIGIN}),  # 401
-        no_database.get("/api/projects", headers={"Origin": UI_ORIGIN}),  # 503
-    ):
-        assert response.headers["access-control-allow-origin"] == UI_ORIGIN
+# The browser hides a response without the CORS header, so errors need it as well.
+def test_a_sign_in_error_reaches_the_web_app(anonymous):
+    response = anonymous.get("/api/projects", headers={"Origin": UI_ORIGIN})
+    assert response.status_code == 401
+    assert response.headers["access-control-allow-origin"] == UI_ORIGIN
+
+
+def test_a_database_error_reaches_the_web_app(no_database):
+    response = no_database.get("/api/projects", headers={"Origin": UI_ORIGIN})
+    assert response.status_code == 503
+    assert response.headers["access-control-allow-origin"] == UI_ORIGIN
 
 
 def test_api_docs_describe_the_routes(anonymous):
@@ -67,20 +73,35 @@ def test_api_docs_describe_the_routes(anonymous):
     assert "security" not in paths["/healthz"]["get"]
 
 
+def test_api_docs_are_scalar(anonymous):
+    docs = anonymous.get("/docs")
+    assert docs.status_code == 200
+    assert "@scalar/api-reference@" in docs.text
+    assert "/openapi.json" in docs.text
+    # Nothing on the page sends our API description to Scalar's cloud.
+    assert '"agent": {"disabled": true}' in docs.text
+    assert '"showDeveloperTools": "never"' in docs.text
+    # Swagger UI and ReDoc are switched off.
+    assert anonymous.get("/redoc").status_code == 404
+
+
 def test_settings_from_the_environment(monkeypatch):
     monkeypatch.setenv("ENTRA_TENANT_ID", "tenant")
     monkeypatch.setenv("ENTRA_API_AUDIENCE", "api://one, two")
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@db.example:5432/app?sslmode=require")
     monkeypatch.setenv("CORS_ORIGINS", "https://a.example,https://b.example")
-    settings = Settings(_env_file=None)
-    assert settings.entra_api_audience == ["api://one", "two"]
-    assert settings.cors_origins == ["https://a.example", "https://b.example"]
+    from_environment = Settings(_env_file=None)
+    assert from_environment.entra_api_audience == ["api://one", "two"]
+    assert from_environment.cors_origins == ["https://a.example", "https://b.example"]
     # A plain PostgreSQL URL is used with the psycopg 3 driver.
-    assert settings.database_url == "postgresql+psycopg://user:secret@db.example:5432/app?sslmode=require"
+    assert (
+        from_environment.database_url
+        == "postgresql+psycopg://user:secret@db.example:5432/app?sslmode=require"
+    )
 
 
-@pytest.mark.parametrize("missing", ["entra_tenant_id", "entra_api_audience", "database_url"])
-def test_required_settings_must_not_be_empty(missing):
-    empty = [] if missing == "entra_api_audience" else ""
-    with pytest.raises(ValidationError, match=missing):
-        make_settings(**{missing: empty})
+@pytest.mark.parametrize("name", ["ENTRA_TENANT_ID", "ENTRA_API_AUDIENCE", "DATABASE_URL"])
+def test_required_settings_must_not_be_empty(monkeypatch, name):
+    monkeypatch.setenv(name, "")
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings(_env_file=None)

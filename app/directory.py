@@ -4,11 +4,7 @@ Replace `search_people` with a call to Graph (/users or /me/people); only the sh
 person (app/schemas.py: Person) matters to the web app.
 """
 
-from __future__ import annotations
-
-from typing import Any
-
-PEOPLE: list[dict[str, Any]] = [
+PEOPLE: list[dict[str, str]] = [
     {
         "id": "p-001",
         "displayName": "Anna Keller",
@@ -102,14 +98,16 @@ PEOPLE: list[dict[str, Any]] = [
 ]
 
 
-def search_people(query: str, limit: int = 8) -> list[dict[str, Any]]:
-    """Case-insensitive match on name, email, title, department and office."""
-    terms = query.lower().split()
-    if not terms:
-        return PEOPLE[:limit]
+# The fields a search looks in.
+SEARCH_FIELDS = ("displayName", "email", "jobTitle", "department", "officeLocation")
 
-    def haystack(person: dict[str, Any]) -> str:
-        fields = ("displayName", "email", "jobTitle", "department", "officeLocation")
-        return " ".join(str(person[field]) for field in fields).lower()
 
-    return [person for person in PEOPLE if all(term in haystack(person) for term in terms)][:limit]
+def search_people(query: str, limit: int = 8) -> list[dict[str, str]]:
+    """The first `limit` people who match every word of the query, in any field, ignoring case."""
+    words = query.lower().split()
+    matches = []
+    for person in PEOPLE:
+        searchable = " ".join(person[field] for field in SEARCH_FIELDS).lower()
+        if all(word in searchable for word in words):
+            matches.append(person)
+    return matches[:limit]

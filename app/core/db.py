@@ -1,24 +1,19 @@
-"""Database access: one async engine per app, one session per request."""
+"""The database: one engine (a pool of connections) for the app, one session per request."""
 
-from __future__ import annotations
+from collections.abc import AsyncGenerator
 
-from collections.abc import AsyncIterator
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from fastapi import Request
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from app.core.config import settings
 
-
-def create_engine(database_url: str) -> AsyncEngine:
-    # Connecting is lazy: the app starts even when the database is down (see /readyz).
-    # pool_pre_ping replaces connections that the database or a firewall has closed.
-    return create_async_engine(database_url, pool_pre_ping=True)
+# Connecting is lazy: the app starts even when the database is down (see /readyz).
+# pool_pre_ping replaces connections that the database or a firewall has closed.
+engine = create_async_engine(settings.database_url, pool_pre_ping=True)
 
 
-def create_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
-    return async_sessionmaker(engine, expire_on_commit=False)
-
-
-async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
+async def get_session() -> AsyncGenerator[AsyncSession]:
     """A session for one request. Routes commit themselves; anything uncommitted is rolled back."""
-    async with request.app.state.sessionmaker() as session:
+    # expire_on_commit=False: objects stay readable after commit() (in async code, reloading
+    # them on access would fail).
+    async with AsyncSession(engine, expire_on_commit=False) as session:
         yield session

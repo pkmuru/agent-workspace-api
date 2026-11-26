@@ -1,7 +1,5 @@
 """Database tables. Schema changes go through an Alembic migration (migrations/versions)."""
 
-from __future__ import annotations
-
 import uuid
 from datetime import datetime
 
@@ -36,8 +34,7 @@ class Project(Base):
 
 
 # A user cannot have two projects with the same name, ignoring case.
-PROJECT_NAME_INDEX = "uq_projects_owner_lower_name"
-Index(PROJECT_NAME_INDEX, Project.owner, func.lower(Project.name), unique=True)
+Index("uq_projects_owner_lower_name", Project.owner, func.lower(Project.name), unique=True)
 
 
 class ProjectThread(Base):

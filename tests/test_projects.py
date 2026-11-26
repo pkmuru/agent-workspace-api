@@ -1,7 +1,5 @@
 """Projects API against a real PostgreSQL (the `api` fixture; skipped without TEST_DATABASE_URL)."""
 
-from __future__ import annotations
-
 import uuid
 
 from fastapi.testclient import TestClient
@@ -28,7 +26,7 @@ def listed(api: TestClient, user: str = "anna") -> list[dict]:
 def test_requires_a_token(anonymous):
     response = anonymous.get("/api/projects")
     assert response.status_code == 401
-    assert response.json() == {"detail": "Missing bearer token"}
+    assert response.json() == {"detail": "Not authenticated"}
 
 
 def test_without_a_database_projects_are_unavailable_and_the_rest_works(no_database):

@@ -1,18 +1,21 @@
 """Request and response bodies. JSON uses camelCase; the web app mirrors these in src/schemas."""
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from pydantic.alias_generators import to_camel
 
 
 class ApiModel(BaseModel):
-    # Attribute docstrings become the field descriptions in /docs.
-    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, use_attribute_docstrings=True)
+    """Base of every body: `created_at` in Python is `createdAt` in JSON."""
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        validate_by_name=True,  # Python code may also use the snake_case names
+        from_attributes=True,  # a model can be built from a database row
+    )
 
 
 class Person(ApiModel):
@@ -37,8 +40,7 @@ class ProjectIn(ApiModel):
 
 
 class ThreadProjectIn(ApiModel):
-    project_id: UUID | None
-    """Required; `null` takes the chat out of its project."""
+    project_id: UUID | None = Field(description="The project for the chat; null takes it out of its project.")
 
 
 class ProjectOut(ApiModel):
@@ -46,8 +48,7 @@ class ProjectOut(ApiModel):
     name: str
     created_at: datetime
     updated_at: datetime
-    thread_ids: list[str]
-    """Ids of the project's chats, oldest link first."""
+    thread_ids: list[str] = Field(description="Ids of the project's chats, oldest link first.")
 
 
 class ProjectList(ApiModel):
