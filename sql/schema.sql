@@ -9,7 +9,7 @@
 -- A user's group of chats. `owner` is the user's Microsoft Entra object id (oid).
 CREATE TABLE IF NOT EXISTS projects (
     id          uuid         NOT NULL DEFAULT gen_random_uuid(),
-    owner       text         NOT NULL,
+    owner       varchar(100) NOT NULL,
     name        varchar(80)  NOT NULL,
     created_at  timestamptz  NOT NULL DEFAULT now(),
     updated_at  timestamptz  NOT NULL DEFAULT now(),
@@ -24,7 +24,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_projects_owner_lower_name ON projects (owne
 -- id is kept here. The primary key makes a chat belong to at most one project, and deleting
 -- a project removes its links (the chats themselves stay).
 CREATE TABLE IF NOT EXISTS project_threads (
-    owner       text         NOT NULL,
+    owner       varchar(100) NOT NULL,
     thread_id   text         NOT NULL,
     project_id  uuid         NOT NULL,
     added_at    timestamptz  NOT NULL DEFAULT now(),
