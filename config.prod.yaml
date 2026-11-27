@@ -5,5 +5,9 @@ database:
   host: ""               # e.g. <server>.postgres.database.azure.com
   ssl_mode: require
 
+# Hosts a backend's base_url may name in this environment. Empty: no backend can be published.
+catalog:
+  allowed_hosts: []      # e.g. ["orders.example.com", "assistant.example.com"]
+
 cors_origins:
   - ""                   # the web app's address, e.g. https://workspace.example.com

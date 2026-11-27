@@ -12,7 +12,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.deps import get_current_user
-from app.api.routes import health, people, projects
+from app.api.routes import catalog, health, people, projects
 from app.core.config import settings
 from app.core.db import engine
 
@@ -54,11 +54,14 @@ async def database_unavailable(request: Request, exc: Exception) -> JSONResponse
     )
 
 
-# The probes need no sign-in; everything under /api does.
+# The probes need no sign-in; everything under /api does. GET /api/catalog/published checks the
+# token itself: the MCP server calls it with an app-only token, which get_current_user refuses.
 app.include_router(health.router)
+app.include_router(catalog.published_router, prefix="/api")
 api = APIRouter(prefix="/api", dependencies=[Depends(get_current_user)])
 api.include_router(people.router)
 api.include_router(projects.router)
+api.include_router(catalog.router)
 app.include_router(api)
 
 # API docs at /docs (Scalar), with the token field ready to fill in. Off: the AI chat ("Agent")

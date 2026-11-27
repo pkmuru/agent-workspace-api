@@ -70,8 +70,24 @@ def test_api_docs_describe_the_routes(anonymous):
         "/api/projects",
         "/api/projects/{project_id}",
         "/api/threads/{thread_id}/project",
+        "/api/catalog/access",
+        "/api/catalog/backends",
+        "/api/catalog/tools",
+        "/api/catalog/backends/{name}",
+        "/api/catalog/tools/{name}",
+        "/api/catalog/{kind}/{name}",
+        "/api/catalog/{kind}/{name}/publish",
+        "/api/catalog/{kind}/{name}/unpublish",
+        "/api/catalog/{kind}/{name}/revisions",
+        "/api/catalog/{kind}/{name}/revisions/{version}/restore",
+        "/api/catalog/published",
     }
     assert paths["/api/people"]["get"]["security"] == [{"HTTPBearer": []}]
+    # The MCP server's route checks the bearer token too, outside the router-wide sign-in.
+    assert paths["/api/catalog/published"]["get"]["security"] == [{"HTTPBearer": []}]
+    # The specs are in the docs: they are the contract with the MCP server.
+    schemas = anonymous.get("/openapi.json").json()["components"]["schemas"]
+    assert {"BackendSpec", "ToolSpec", "PublishedCatalog"} <= set(schemas)
     assert "security" not in paths["/healthz"]["get"]
 
 

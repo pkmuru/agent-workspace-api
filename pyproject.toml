@@ -1,13 +1,13 @@
 [project]
 name = "agent-workspace-api"
 version = "0.1.0"
-description = "Our own API for the Agent Workspace UI: people search and projects (FastAPI, PostgreSQL)"
+description = "Our own API for the Agent Workspace UI: people search, projects and the tool catalog (FastAPI, PostgreSQL)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     # `fastapi dev` and `fastapi run`, without the FastAPI Cloud deploy tool (we deploy ourselves).
     "fastapi[standard-no-fastapi-cloud-cli]>=0.165",
-    "pydantic>=2.11",
+    "pydantic>=2.12",  # Field(exclude_if=...)
     # Settings from config.yaml and config.<APP_ENV>.yaml; credentials from the environment or .env.
     "pydantic-settings[yaml]>=2.16",
     "sqlalchemy[asyncio]>=2.1",
@@ -19,6 +19,9 @@ dependencies = [
     "scalar-fastapi>=1.11",
     # Tokens for other APIs on the user's behalf (on-behalf-of flow); Microsoft's official library.
     "msal>=1.39",
+    # The tool catalog: checks a tool's `select` (JMESPath) and `input_schema` (JSON Schema) before publishing.
+    "jmespath>=1.1",
+    "jsonschema>=4.26",
 ]
 
 [dependency-groups]

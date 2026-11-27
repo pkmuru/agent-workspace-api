@@ -8,9 +8,9 @@ Every setting and its meaning is in config.yaml; this file only says what a vali
 
 import os
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, SecretStr
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -53,6 +53,34 @@ class DatabaseSettings(BaseModel):
     schema_name: Annotated[str, Field(pattern=r"^[a-z_][a-z0-9_]*$", max_length=63)]
 
 
+def quoted(value: Any) -> Any:
+    """A GPN must be written in quotes: YAML reads 012345 as a number and drops the leading zero
+    (or, worse, reads it as an octal number), so it would never match the token's GPN."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"must be a string in quotes, e.g. '012345', not the YAML number {value!r}: "
+            "an unquoted number loses its leading zeros"
+        )
+    return value
+
+
+Gpn = Annotated[str, BeforeValidator(quoted), Field(min_length=1)]
+
+
+class CatalogSettings(BaseModel):
+    model_config = NO_UNKNOWN_KEYS
+
+    # Lowercase, as urllib reports a URL's host.
+    allowed_hosts: list[Annotated[str, Field(min_length=1), AfterValidator(str.lower)]]
+    admin_users: list[Gpn]
+
+
+class UserClaimsSettings(BaseModel):
+    model_config = NO_UNKNOWN_KEYS
+
+    gpn: NonEmpty
+
+
 class Settings(BaseSettings):
     """config.yaml, with config.<APP_ENV>.yaml on top."""
 
@@ -63,6 +91,8 @@ class Settings(BaseSettings):
 
     entra: EntraSettings
     database: DatabaseSettings
+    catalog: CatalogSettings
+    user_claims: UserClaimsSettings
     cors_origins: list[NonEmpty]
 
     @classmethod

@@ -1,10 +1,26 @@
-"""Request and response bodies. JSON uses camelCase; the web app mirrors these in src/schemas."""
+"""Request and response bodies. JSON uses camelCase; the web app mirrors these in src/schemas.
 
+The exception are the catalog specs (BackendSpec, ToolSpec, at the end): they are the contract
+with the MCP server and keep its snake_case names.
+"""
+
+import re
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any, Literal, Self
+from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 
@@ -53,3 +69,208 @@ class ProjectOut(ApiModel):
 
 class ProjectList(ApiModel):
     items: list[ProjectOut]
+
+
+# ---- The tool catalog -----------------------------------------------------------------------
+#
+# BackendSpec and ToolSpec are the contract with the MCP server (staat-mcp), which fetches them
+# from GET /api/catalog/published and keeps read-side copies (src/staat_mcp/catalog/specs.py).
+# tests/data/catalog.example.json is checked in both projects' tests, so the two cannot drift
+# apart unnoticed. JSON names are snake_case, as in the MCP server's config.yaml. A spec is
+# stored with every default filled in, so the MCP server never guesses one.
+#
+# These models check single fields only, so a half-finished draft can be saved. What a spec
+# needs beyond that (its backend is published, its JSON Schema and JMESPath are valid, ...) is
+# checked on publish (app/api/routes/catalog.py).
+
+
+class Spec(BaseModel):
+    # A misspelt field is an error instead of being ignored (and lost).
+    model_config = ConfigDict(extra="forbid")
+
+
+# Lowercase letters, digits and "_", starting with a letter: as the MCP server names tools.
+CatalogName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$", max_length=64)]
+
+# Many agents accept tool names up to 64 characters.
+TOOL_NAME_MAX = 64
+
+BackendAuth = Literal["obo", "app", "passthrough", "api_key", "none"]
+Seconds = Annotated[float, Field(gt=0)]
+
+
+def absolute_http_url(value: str) -> str:
+    parsed = urlparse(value.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("must be an absolute http or https URL")
+    return value.strip().rstrip("/")
+
+
+class BackendSpec(Spec):
+    """A service the MCP server calls: where it is, and how the MCP server signs in to it."""
+
+    name: CatalogName
+    base_url: Annotated[str, AfterValidator(absolute_http_url)] = Field(
+        description="Absolute http(s) URL, without a trailing /. Its host must be in catalog.allowed_hosts."
+    )
+    auth: BackendAuth = Field(
+        default="obo",
+        description="obo: the user's token exchanged on-behalf-of; app: the MCP server's own token; "
+        "passthrough: the caller's token as is; api_key: a key in a header; none.",
+    )
+    scopes: list[str] = Field(default=[], description="Scopes of the token; needed for obo and app.")
+    api_key_ref: str = Field(
+        default="",
+        description="For auth api_key: the NAME of a secret held by the MCP server, never the secret itself.",
+    )
+    api_key_header: str = "X-Api-Key"
+    headers: dict[str, str] = Field(default={}, description="Sent with every request.")
+    timeout_seconds: Seconds = 30.0
+    stream_idle_timeout_seconds: Seconds = 120.0
+    stream_total_timeout_seconds: Seconds = 300.0
+    endpoints: dict[str, str] = Field(
+        default={}, description="Endpoint name -> path, for the MCP server's own (Python) tools."
+    )
+    probe_path: str = Field(
+        default="", description="Path the MCP server's checks GET; the base URL when empty."
+    )
+    enabled: bool = True
+
+
+class SseSpec(Spec):
+    """How the MCP server reads a Server-Sent Events stream."""
+
+    decoder: Literal["text", "typed", "array"] = "typed"
+    text_field: str | None = None
+    progress: Literal["none", "text", "raw"] = "text"
+
+
+class ErrorRule(Spec):
+    """A backend error, turned into a message the agent understands."""
+
+    status: Annotated[int, Field(ge=300, le=599)]
+    contains: str | None = Field(default=None, description="Only when the response body contains this text.")
+    message: str = Field(description='Template: "${args.x}" is the argument x, as text.')
+
+
+def unset(value: object) -> bool:
+    return value is None
+
+
+class ToolAnnotations(Spec):
+    """The MCP tool annotations, with their MCP names; any other key is an error. Hints that are
+    not set are left out of the JSON."""
+
+    model_config = ConfigDict(extra="forbid", serialize_by_alias=True)
+
+    title: str | None = Field(default=None, exclude_if=unset)
+    read_only_hint: StrictBool | None = Field(default=None, alias="readOnlyHint", exclude_if=unset)
+    destructive_hint: StrictBool | None = Field(default=None, alias="destructiveHint", exclude_if=unset)
+    idempotent_hint: StrictBool | None = Field(default=None, alias="idempotentHint", exclude_if=unset)
+    open_world_hint: StrictBool | None = Field(default=None, alias="openWorldHint", exclude_if=unset)
+
+
+# "{order_id}" in a tool's path: a plain argument name, as the MCP server fills them in.
+PATH_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class ToolSpec(Spec):
+    """One tool for the agents: one call to a backend. The agent sees it as `<group>_<name>`."""
+
+    name: CatalogName
+    group: CatalogName
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    annotations: ToolAnnotations = ToolAnnotations()
+    enabled: bool = True
+    input_schema: dict[str, JsonValue] = Field(
+        default={"type": "object", "properties": {}},
+        description='JSON Schema of the arguments, with "type": "object".',
+    )
+    backend: CatalogName
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+    path: str = Field(description="Starts with /, relative to the backend's base_url; may hold {argument}s.")
+    mode: Literal["rest", "sse"] = "rest"
+    sse: SseSpec | None = Field(default=None, description="Only with mode sse.")
+    query: dict[str, JsonValue] | None = Field(
+        default=None, description='Template: "${args.x}" is the argument x, keeping its type.'
+    )
+    body: JsonValue = Field(default=None, description="Template, as query.")
+    headers: dict[str, str] | None = Field(default=None, description="Template, as query.")
+    select: str | None = Field(default=None, description="JMESPath expression applied to the response.")
+    errors: list[ErrorRule] = []
+
+    @field_validator("input_schema")
+    @classmethod
+    def object_schema(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if value.get("type") != "object":
+            raise ValueError('must have "type": "object"')
+        return value
+
+    @field_validator("path")
+    @classmethod
+    def path_with_plain_placeholders(cls, value: str) -> str:
+        if not value.startswith("/"):
+            raise ValueError("must start with /")
+        rest = PATH_PLACEHOLDER.sub("", value)
+        if "{" in rest or "}" in rest:
+            raise ValueError("placeholders must be {name}, a plain argument name")
+        return value
+
+    @model_validator(mode="after")
+    def short_tool_name(self) -> Self:
+        if len(self.tool_name) > TOOL_NAME_MAX:
+            raise ValueError(f"group_name must be at most {TOOL_NAME_MAX} characters")
+        return self
+
+    @property
+    def tool_name(self) -> str:
+        """The name the agent sees, and the tool's name in the catalog."""
+        return f"{self.group}_{self.name}"
+
+
+class CatalogEntry(ApiModel):
+    """A backend or tool as the admins see it: the draft and what is published."""
+
+    name: str
+    draft: dict[str, Any]
+    published: dict[str, Any] | None
+    state: Literal["draft", "published", "changed"] = Field(
+        description="draft: not published; published: the draft is published; changed: the draft differs."
+    )
+    updated_by: str = Field(description="Entra object id of the admin who saved the draft.")
+    updated_by_name: str = Field(description="Their display name then; empty when the token had none.")
+    updated_at: datetime
+    published_by: str | None = Field(description="Entra object id of the admin who published it.")
+    published_by_name: str | None = Field(description="Their display name then.")
+    published_at: datetime | None
+
+
+class CatalogEntryList(ApiModel):
+    items: list[CatalogEntry]
+
+
+class CatalogRevisionOut(ApiModel):
+    version: int
+    spec: dict[str, Any]
+    published_by: str = Field(description="Entra object id of the admin who published it.")
+    published_by_name: str = Field(description="Their display name then; empty when the token had none.")
+    published_at: datetime
+
+
+class CatalogAccess(ApiModel):
+    """What the signed-in user may do in the catalog; the web app shows the edit controls by it."""
+
+    can_edit: bool
+    reason: str | None = Field(description="Why not, when can_edit is false (the 403 text of an edit).")
+
+
+class CatalogRevisionList(ApiModel):
+    items: list[CatalogRevisionOut] = Field(description="Newest first.")
+
+
+class PublishedCatalog(BaseModel):
+    """What the MCP server fetches: every published and enabled backend and tool."""
+
+    version: str = Field(description="Changes whenever the content changes; also the ETag.")
+    backends: list[BackendSpec]
+    tools: list[ToolSpec]

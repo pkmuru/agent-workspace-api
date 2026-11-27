@@ -7,6 +7,9 @@ these fixtures (they all set up that same app):
 - `no_database`  signed in as a test user; the database cannot be reached
 - `api`          signed in as a test user, on a fresh database schema of its own, made by
                  sql/schema.sql in a PostgreSQL that the tests start themselves.
+
+A test that takes `api` may also take `schema_url`, the URL of that same schema, to read or write
+rows directly.
 """
 
 import os
@@ -37,9 +40,14 @@ from app.main import app
 SCHEMA_SQL = Path(__file__).parent.parent / "sql" / "schema.sql"
 
 
-def fake_user(x_test_user: Annotated[str, Header()] = "anna") -> CurrentUser:
-    """Stands in for the Entra token check; a test picks the user with the X-Test-User header."""
-    return CurrentUser(id=x_test_user, name=x_test_user.title(), access_token="test-token")
+def fake_user(
+    x_test_user: Annotated[str, Header()] = "anna", x_test_gpn: Annotated[str, Header()] = ""
+) -> CurrentUser:
+    """Stands in for the Entra token check; a test picks the user with the X-Test-User header,
+    and the user's GPN with X-Test-GPN (none by default, as a token without the GPN claim)."""
+    return CurrentUser(
+        id=x_test_user, name=x_test_user.title(), access_token="test-token", gpn=x_test_gpn or None
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -76,34 +84,37 @@ def database(tmp_path_factory: pytest.TempPathFactory) -> Iterator[URL]:
 
 
 @pytest.fixture
-def api(database: URL) -> Iterator[TestClient]:
-    """Signed in, on a schema of its own, made by sql/schema.sql."""
-    url = database
+def schema_url(database: URL) -> Iterator[URL]:
+    """A schema of the test's own, with the tables of sql/schema.sql; dropped afterwards."""
     schema = f"test_{uuid.uuid4().hex[:12]}"
-    # Only the test schema is on the search path, so nothing here can touch tables in "public".
-    schema_url = url.update_query_dict({"options": f"-csearch_path={schema}"})
-
-    admin = create_engine(url, isolation_level="AUTOCOMMIT")
+    admin = create_engine(database, isolation_level="AUTOCOMMIT")
     with admin.connect() as connection:
         connection.execute(text(f'CREATE SCHEMA "{schema}"'))
     try:
-        create_tables(schema_url)
-
-        # NullPool: a connection per request, so none is shared between the test's event loops.
-        test_engine = create_async_engine(schema_url, poolclass=NullPool)
-
-        async def get_test_session() -> AsyncIterator[AsyncSession]:
-            async with AsyncSession(test_engine) as session:
-                yield session
-
-        app.dependency_overrides[get_session] = get_test_session
-        app.dependency_overrides[get_current_user] = fake_user
-        with TestClient(app) as client:
-            yield client
+        # Only the test schema is on the search path, so nothing here can touch tables in "public".
+        url = database.update_query_dict({"options": f"-csearch_path={schema}"})
+        create_tables(url)
+        yield url
     finally:
         with admin.connect() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+@pytest.fixture
+def api(schema_url: URL) -> Iterator[TestClient]:
+    """Signed in, on a schema of its own, made by sql/schema.sql."""
+    # NullPool: a connection per request, so none is shared between the test's event loops.
+    test_engine = create_async_engine(schema_url, poolclass=NullPool)
+
+    async def get_test_session() -> AsyncIterator[AsyncSession]:
+        async with AsyncSession(test_engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = get_test_session
+    app.dependency_overrides[get_current_user] = fake_user
+    with TestClient(app) as client:
+        yield client
 
 
 def create_tables(url: URL) -> None:

@@ -7,8 +7,10 @@ changes, change them to match.
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import DateTime, FetchedValue
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -39,3 +41,45 @@ class ProjectThread(Base):
     thread_id: Mapped[str] = mapped_column(primary_key=True)
     project_id: Mapped[uuid.UUID]
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CatalogRecord:
+    """The columns of catalog_backends and catalog_tools: one backend or tool of the catalog.
+
+    `draft` and `published` hold a whole BackendSpec or ToolSpec (app/schemas.py) as JSON.
+    none_as_null: Python None is SQL NULL (not published), not the JSON value `null`.
+    """
+
+    name: Mapped[str] = mapped_column(primary_key=True)
+    draft: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    published: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    updated_by: Mapped[str]
+    updated_by_name: Mapped[str]
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    published_by: Mapped[str | None]
+    published_by_name: Mapped[str | None]
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CatalogBackend(CatalogRecord, Base):
+    __tablename__ = "catalog_backends"
+
+
+class CatalogTool(CatalogRecord, Base):
+    """`name` is the name the agent sees: `<group>_<name>` of the spec."""
+
+    __tablename__ = "catalog_tools"
+
+
+class CatalogRevision(Base):
+    """A published spec, kept for the history. `kind` is 'backend' or 'tool'."""
+
+    __tablename__ = "catalog_revisions"
+
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    spec: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    published_by: Mapped[str]
+    published_by_name: Mapped[str]
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

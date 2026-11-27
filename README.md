@@ -1,13 +1,16 @@
 # Agent Workspace API
 
-Our own API for the Agent Workspace web app: **people search** for the people picker and
-**projects** (the user's groups of chats). FastAPI, PostgreSQL, Microsoft Entra ID.
+Our own API for the Agent Workspace web app: **people search** for the people picker,
+**projects** (the user's groups of chats) and the **tool catalog** (the backends and tools that
+the MCP server serves to agents). FastAPI, PostgreSQL, Microsoft Entra ID.
 
 The agents are not here. The web app talks to two services:
 
 ```
 browser ──(token for the agents)──▶ LangGraph Agent Server   chats, runs      (:2024 locally)
-        └─(token for this API)────▶ agent-workspace-api      people, projects (:8000) ──▶ PostgreSQL
+        └─(token for this API)────▶ agent-workspace-api      people, projects, (:8000) ──▶ PostgreSQL
+                                                             tool catalog
+staat-mcp (MCP server) ──(app-only token)──▶ GET /api/catalog/published
 ```
 
 | Repo | What |
@@ -15,6 +18,7 @@ browser ──(token for the agents)──▶ LangGraph Agent Server   chats, ru
 | `agent-workspace-ui` | React app (:5173) |
 | `agent-workspace-api` | this service (:8000) |
 | `agent-workspace-agents` | reference Agent Server for local development (:2024) |
+| `staat-assist-mcp-poc` | the MCP server (`staat-mcp`): serves the published catalog's tools to agents |
 
 ## Run locally
 
@@ -39,7 +43,7 @@ access token as the bearer token under **Authentication**; it is not stored in t
 
 | File | Holds | Committed |
 |---|---|---|
-| `config.yaml` | every setting, grouped in sections (`entra:`, `database:`) | yes |
+| `config.yaml` | every setting, grouped in sections (`entra:`, `database:`, `catalog:`) | yes |
 | `config.dev.yaml`, `config.prod.yaml` | only the values that differ in that environment | yes |
 | `config.test.yaml` | the tests' settings (not deployed) | yes |
 | `.env` | credentials, for local development | **no** |
@@ -66,6 +70,9 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `database.host`, `.port`, `.name`, `.user` | The PostgreSQL server |
 | `database.ssl_mode` | `prefer`; `require` for Azure Database for PostgreSQL |
 | `database.schema_name` | The schema with the app's tables (`staat`); the app's only search path |
+| `catalog.allowed_hosts` | Hosts a backend's `base_url` may name; checked on publish. `config.dev.yaml`: `localhost`, `127.0.0.1` |
+| `catalog.admin_users` | GPNs of the people who may change, publish and delete catalog entries, **in quotes** (`['12345678', '012323']`): a GPN can start with 0, so an unquoted number stops the start |
+| `user_claims.gpn` | Name of the access token claim that holds the user's GPN (`user_gpn`); see [The tool catalog](#the-tool-catalog) |
 | `cors_origins` | List of the web app's origins |
 | `DATABASE_PASSWORD` | Credential: environment variable (or `.env`) only |
 | `ENTRA_CLIENT_SECRET` | Credential, optional: only to [call another API for the user](#calling-another-api-for-the-user-on-behalf-of) |
@@ -83,11 +90,22 @@ Everything under `/api` needs `Authorization: Bearer <Entra access token>`. Erro
 | `PATCH /api/projects/{id}` `{name}` | Rename. 404 when it is not the caller's |
 | `DELETE /api/projects/{id}` | 204. Its chats are not deleted; they just leave the project |
 | `PUT /api/threads/{thread_id}/project` `{projectId}` | 204. Puts the chat in that project (and out of any other); `null` takes it out |
+| `GET /api/catalog/access` | `{canEdit, reason}`: whether the caller may edit the catalog; `reason` (else `null`) is the 403 text an edit would get |
+| `GET /api/catalog/backends`, `GET /api/catalog/tools` | `{items: [{name, draft, published, state, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt}]}`, by name. `state`: `draft`, `published` or `changed` |
+| `GET /api/catalog/{kind}/{name}` | One entry (`kind`: `backends` or `tools`). 404 |
+| `PUT /api/catalog/backends/{name}` `BackendSpec`, `PUT /api/catalog/tools/{name}` `ToolSpec` | **Admin.** Creates the entry or replaces its draft; the published spec stays. A tool's `name` here is `<group>_<name>`. The path and the spec must name the same; only single fields are checked (422) |
+| `DELETE /api/catalog/{kind}/{name}` | **Admin.** 204; the revisions stay. A backend that a tool uses (draft or published): 409 |
+| `POST /api/catalog/{kind}/{name}/publish` | **Admin.** Checks the draft; with no problems it becomes the published spec and a new revision. Otherwise 422 with every problem: `{detail: [{field, message}]}` |
+| `POST /api/catalog/{kind}/{name}/unpublish` | **Admin.** The MCP server stops serving it; the draft stays. A backend that a published tool uses: 409 |
+| `GET /api/catalog/{kind}/{name}/revisions` | `{items: [{version, spec, publishedBy, publishedByName, publishedAt}]}`, newest first |
+| `POST /api/catalog/{kind}/{name}/revisions/{version}/restore` | **Admin.** That revision becomes the draft (also of a deleted entry); publish it to serve it |
+| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools}`: what is published and enabled (a tool only with its backend). `ETag`; 304 to a matching `If-None-Match` |
 | `GET /healthz` | The process is up (liveness probe, no sign-in) |
 | `GET /readyz` | The database answers, else 503 (readiness probe, no sign-in) |
 | `GET /docs`, `GET /openapi.json` | API docs (Scalar) and the OpenAPI description they show (no sign-in) |
 
 People search is a fake directory (`app/directory.py`); replace it with Microsoft Graph.
+**Admin** routes need a GPN in `catalog.admin_users`, else 403 (see [The tool catalog](#the-tool-catalog)).
 
 ## How it is built
 
@@ -96,20 +114,22 @@ app/main.py              the app: CORS, the 503 handler, the routers, the API do
 app/core/config.py       settings (YAML files) and credentials (environment), read once
 app/core/db.py           the database engine, and one session per request
 app/core/security.py     reads and checks Entra access tokens
-app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep
-app/api/routes/          health.py, people.py, projects.py
+app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep, CatalogAdminDep, get_catalog_reader
+app/api/routes/          health.py, people.py, projects.py, catalog.py
 app/models.py            the tables' columns (SQLAlchemy)
-app/schemas.py           request and response bodies (Pydantic, camelCase JSON)
+app/schemas.py           request and response bodies (Pydantic, camelCase JSON), and the catalog specs
 app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
 config.yaml, config.<env>.yaml   settings, no passwords
 scripts/build_zip.py     builds the zip for Azure App Service; startup.sh starts it there
-tests/
+tests/                   tests/data/catalog.example.json: the catalog contract, shared with the MCP server
 ```
 
 - **Sign-in.** A token must be signed by the tenant, not expired, issued for this API
   (`entra.api_audience`), carry the user's object id (`oid`) and this API's scope
-  (`entra.required_scope`), so a service's app-only token is refused. A token for the Agent Server is
+  (`entra.required_scope`), so a service's app-only token is refused. The one exception is
+  `GET /api/catalog/published`, which the MCP server calls with its app-only token (see
+  [The tool catalog](#the-tool-catalog)). A token for the Agent Server is
   refused, so this API needs its own app registration (or its own scope) and the web app asks for
   a token per service. There is no switch to turn the check off; tests replace the dependency.
 - **Whose data.** Every project row has an `owner`, the caller's `oid`, and every statement
@@ -139,9 +159,109 @@ tests/
 | Database | SQLAlchemy 2 (async) + psycopg 3 | The standard toolkit; psycopg 3 is one driver for sync and async code. SQLModel was tried and left out: the type checker then needs `col(...)` around most columns |
 | Incoming tokens | PyJWT + FastAPI's `HTTPBearer` | Microsoft's guidance for Python web APIs is to validate the token in the API; PyJWT is what FastAPI's docs use (python-jose is unmaintained) |
 | Tokens for other APIs | MSAL Python (`msal`) | Microsoft's official library for the on-behalf-of flow |
+| Catalog checks | jmespath, jsonschema | The reference Python libraries for JMESPath and JSON Schema; only used to check a tool before it is published |
 | API docs | scalar-fastapi | Scalar's own package; the page script's version is pinned |
 | Tooling | uv, Ruff, ty, pytest | uv, Ruff and pytest are the current standards. ty (from Astral, like uv and Ruff) is chosen for speed; it is beta, so `uv.lock` pins it |
 | Test database | pixeltable-pgserver | A real PostgreSQL without Docker or a system install (testcontainers needs Docker, pytest-postgresql an installed PostgreSQL) |
+
+## The tool catalog
+
+The MCP server (`staat-mcp`) serves two kinds of tools to agents: its own, written in Python,
+and the **catalog** tools, which are data stored here. A catalog tool is one call to a
+backend (`GET /orders/{order_id}`, or a POST whose answer streams back as Server-Sent Events).
+This API stores, checks, publishes and keeps the history of backends and tools; it never runs
+a tool. The MCP server fetches `GET /api/catalog/published` every few seconds and serves what
+it gets, without a restart.
+
+| Table | Holds |
+|---|---|
+| `catalog_backends` | One row per backend: `name`, `draft`, `published` (NULL: not published), `updated_by`, `updated_by_name`, `updated_at`, `published_by`, `published_by_name`, `published_at` |
+| `catalog_tools` | The same per tool; `name` is `<group>_<name>`, the name the agent sees |
+| `catalog_revisions` | Every published spec: `kind` (`backend`, `tool`), `name`, `version` (1, 2, ...), `spec`, `published_by`, `published_by_name`, `published_at` |
+
+`draft` and `published` hold the whole spec as JSON, so a new spec field needs no table change.
+`updated_by` and `published_by` are the admin's Entra object id; `updated_by_name` and
+`published_by_name` their display name at that time (the token's `name` claim, empty when it
+has none), for the web app to show.
+
+**The specs** are `BackendSpec` and `ToolSpec` in `app/schemas.py`, and in the API docs
+(`/docs`). Unlike the rest of this API their JSON names are snake_case, as in the MCP server's
+`config.yaml`. A spec is stored with every default filled in. `tests/data/catalog.example.json`
+shows a whole `/published` answer with a REST and an SSE tool; the MCP server's tests read the
+same document, so the two sides cannot drift apart unnoticed.
+
+- Backend: `base_url`, `auth` (`obo`, `app`, `passthrough`, `api_key`, `none`), `scopes`,
+  `api_key_ref` (the **name** of a secret the MCP server holds; no secret is ever stored here),
+  `headers`, timeouts, `endpoints` (for the MCP server's Python tools), `probe_path`, `enabled`.
+- Tool: `name`, `group`, `description`, `annotations`, `enabled`, `input_schema` (JSON Schema),
+  `backend`, `method`, `path` (with `{argument}`s), `mode` (`rest`, `sse`) and `sse`,
+  `query`/`body`/`headers` templates (`"${args.x}"` is the argument x), `select` (JMESPath),
+  `errors` (`{status, contains, message}`).
+
+**Draft, then publish.** `PUT` saves a draft and checks single fields only, so a half-finished
+tool can be saved. Publishing checks the rest and answers 422 with every problem at once:
+
+- backend: the host of `base_url` is in `catalog.allowed_hosts`; `obo` and `app` have scopes;
+  `api_key` has `api_key_ref`.
+- tool: its backend exists and is published; `input_schema` is a valid JSON Schema; `select`
+  is a valid JMESPath expression; every `{x}` in `path` and every `${args.x}` in the templates
+  (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`; a template
+  holds no other `${...}` (not `${args.x.y}`, not `${args.}`); `sse` only with `mode: sse`.
+
+A draft is refused (422) already when a single field is wrong, for example `annotations` with a
+key other than the MCP hints `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`,
+`openWorldHint`, an `errors[].status` outside 300 to 599, or a `path` placeholder that is not
+a plain `{name}`. The MCP server skips a record it cannot read, so what passes here must be
+readable there; `tests/data/catalog.mcp.example.json` (a copy of the MCP server's example) is
+checked against these models.
+
+To roll back, restore a revision into the draft and publish it. `GET /published` sends only
+what is published **and** enabled, and a tool only when its backend is sent too (a tool whose
+backend is disabled is left out). A published row that no longer fits the spec models (saved
+before they changed, or edited in the database) is left out as well, with an error in the log
+naming it, so the rest of the catalog is still served. Its `version` (also the `ETag`) is a
+hash of the content: it changes with every publish or unpublish that changes what the MCP
+server gets.
+
+**Who may do what.**
+
+| Who | May |
+|---|---|
+| Every signed-in user | Read: every `GET` of the catalog, the drafts and the history included |
+| A user whose GPN is in `catalog.admin_users` | Also change: save, delete, publish, unpublish, restore |
+| Any valid token for this API, also an app-only one | `GET /api/catalog/published` |
+
+Changing is guarded because a tool decides where the MCP server sends the users' tokens. The
+GPN comes from the access token's claim named by `user_claims.gpn` and is compared as an exact
+string (`012323` is not `12323`). An edit without it answers 403 `Your token has no user_gpn
+claim.`; a GPN that is not listed, 403 `You are not in catalog.admin_users.` The web app asks
+`GET /api/catalog/access` to know whether to show the edit controls. Changing the list is a
+config change and a restart.
+
+`GET /published` accepts a user's token (with this API's scope, as everywhere) and an app-only
+token without any role: the MCP server signs in as itself (client credentials, scope
+`api://<this API's client id>/.default`). So **any app in the tenant that can get a token for
+this API can read the published catalog**. That is why the catalog never holds a secret: a
+backend names the MCP server's secret (`api_key_ref`), never its value. (If this API's
+enterprise application is set to **Assignment required**, an app needs an app role assignment
+to get a token at all.)
+
+**The GPN claim**, once, on **this API's** app registration (the one in `entra.client_id`).
+Access tokens are made from the manifest of the API they are for, so the claim must be
+configured here, not on the web app's registration:
+
+- The GPN is a directory extension attribute registered on **this** app registration: add it
+  under **Token configuration** > **Add optional claim** > **Access**. Entra names it
+  `extn.<attribute name>` in the token; put that name in `user_claims.gpn`.
+- The GPN is an attribute from elsewhere (for example synced from on-premises by Entra
+  Connect, registered on another app): map it with a
+  [claims mapping policy](https://learn.microsoft.com/entra/identity-platform/claims-customization-powershell)
+  on this API's service principal (`ExtensionID` of the attribute, `JWTClaimType` the claim
+  name, e.g. `user_gpn`), and set `acceptMappedClaims` to `true` in this app's manifest.
+
+Then check a token: sign in through the web app, copy its token for this API and decode it
+(for example on https://jwt.ms); the claim must be there. A user who signed in before the
+change gets it with their next token.
 
 ## Calling another API for the user (on-behalf-of)
 
@@ -243,7 +363,8 @@ PGOPTIONS='-csearch_path=staat' psql "$DB" -f sql/schema.sql
 In a SQL tool (pgAdmin, DBeaver, Azure Data Studio), run `CREATE SCHEMA IF NOT EXISTS staat;
 SET search_path = staat;` first, then `sql/schema.sql` in the same session.
 If the app connects as a different user from the one that made the tables, that user needs
-`GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on the two tables.
+`GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on its tables (`projects`,
+`project_threads`, `catalog_backends`, `catalog_tools`, `catalog_revisions`).
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
 `app/models.py`. The tests create their tables from `sql/schema.sql`, so a broken file fails
@@ -301,8 +422,10 @@ To Azure App Service (Linux) as a zip with everything the app needs; App Service
   Optional: `WEB_CONCURRENCY=2` runs two worker processes instead of one (uvicorn reads it); a
   common start is one or two per CPU core of the App Service plan.
 - Health check path: `/healthz`.
-- Fill in `config.prod.yaml` (database host, the web app's origin) and create the tables
-  (see [Database tables](#database-tables)).
+- Fill in `config.prod.yaml` (database host, the web app's origin, `catalog.allowed_hosts`) and
+  create the tables (see [Database tables](#database-tables)). `catalog.allowed_hosts` is per
+  environment: the hosts of that environment's backends. While it is empty, no backend can be
+  published, so the MCP server gets no catalog tools.
 
 **Each deploy**, one of two zips:
 

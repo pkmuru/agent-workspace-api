@@ -25,6 +25,11 @@ database:
   user: app
   ssl_mode: prefer
   schema_name: staat
+catalog:
+  allowed_hosts: [Orders.Example.com]
+  admin_users: ['012345', "7"]
+user_claims:
+  gpn: user_gpn
 cors_origins:
   - http://localhost:5173
 """
@@ -56,6 +61,8 @@ def test_prod_changes_single_keys(tmp_path):
     # The rest of the section stays as in config.yaml.
     assert (read.database.name, read.database.user, read.database.port) == ("app", "app", 5432)
     assert read.entra.api_audience == ["api://one", "two"]
+    assert read.catalog.allowed_hosts == ["orders.example.com"]  # lowercase, as a URL's host
+    assert read.catalog.admin_users == ["012345", "7"]
 
 
 def test_settings_come_only_from_the_yaml_files(tmp_path, monkeypatch):
@@ -98,11 +105,23 @@ def test_the_password_is_required(tmp_path, monkeypatch):
         ("database:\n  schema_name: 'staat,public'\n", "database.schema_name"),  # one schema
         ("database:\n  schema_name: Staat\n", "database.schema_name"),  # would need quoting
         ("databse:\n  host: x\n", "databse"),  # misspelt section
+        ("catalog:\n  allowed_hosts: ['']\n", "catalog.allowed_hosts.0"),
+        ("catalog:\n  admin_users: ['']\n", "catalog.admin_users.0"),
+        ("user_claims:\n  gpn: ''\n", "user_claims.gpn"),
     ],
 )
 def test_wrong_settings_stop_the_start(tmp_path, prod, error):
     with pytest.raises(ValidationError, match=error):
         read_settings(tmp_path, prod=prod)
+
+
+@pytest.mark.parametrize("unquoted", ["12345678", "012323"])
+def test_a_gpn_written_as_a_number_stops_the_start(tmp_path, unquoted):
+    """Unquoted, YAML reads 12345678 as a number and 012323 as the octal number 5331."""
+    with pytest.raises(ValidationError, match=r"catalog\.admin_users\.0") as error:
+        read_settings(tmp_path, prod=f"catalog:\n  admin_users: [{unquoted}, '012323']\n")
+    assert "must be a string in quotes, e.g. '012345'" in str(error.value)
+    assert "an unquoted number loses its leading zeros" in str(error.value)
 
 
 def test_the_database_url_uses_psycopg_and_hides_the_password():

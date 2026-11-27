@@ -38,11 +38,15 @@ class CurrentUser:
     name: str
     # The bearer token the user sent, for calls on their behalf. repr=False: never in logs.
     access_token: str = field(repr=False)
+    # The user's GPN, from the claim named by user_claims.gpn; None when the token has none.
+    gpn: str | None = None
 
 
 def read_access_token(token: str) -> dict[str, Any]:
     """Returns the token's claims after checking its signature, expiry, issuer and audience.
 
+    Fits a user's token and an app-only token (a service signed in as itself) alike: both carry
+    `oid`, the object id of the user or of the service's service principal.
     Raises jwt.PyJWTError for a token that is not acceptable.
     Blocking: the signing keys are fetched over HTTP when they are not in the cache.
     """

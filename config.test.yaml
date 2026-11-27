@@ -12,3 +12,8 @@ database:
   port: 1
   name: none
   user: nobody
+
+# The hosts of the backends in tests/test_catalog.py and tests/data/catalog.example.json.
+catalog:
+  allowed_hosts: [orders.example.com, assistant.example.com]
+  admin_users: ['12345678', '012323']

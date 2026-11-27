@@ -21,6 +21,17 @@ database:
   ssl_mode: prefer       # Azure Database for PostgreSQL: require
   schema_name: staat     # the schema that holds the app's tables (see sql/schema.sql)
 
+# The tool catalog (/api/catalog): the backends and tools that the MCP server serves to agents.
+# Every signed-in user may read it; only the people in admin_users may change it.
+catalog:
+  allowed_hosts: []      # hosts a backend's base_url may name, checked on publish, e.g. ["orders.example.com"]
+  admin_users: []        # GPNs of the people who may edit the catalog, IN QUOTES: ['12345678', '012323']
+
+# Claims of the user's access token, by name. They must be configured on THIS API's app
+# registration so that Entra puts them into the tokens for this API (see README).
+user_claims:
+  gpn: user_gpn          # the claim that holds the user's GPN, compared with catalog.admin_users
+
 # Origins of the web app that may call this API from the browser.
 cors_origins:
   - http://localhost:5173

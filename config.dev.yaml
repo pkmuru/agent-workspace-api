@@ -4,3 +4,7 @@
 #   host: my-dev-server.example
 #
 # The password goes in .env.
+
+# The MCP server's mock backend (staat-mcp: dev/mock_backend.py) runs on this machine.
+catalog:
+  allowed_hosts: [localhost, 127.0.0.1]
