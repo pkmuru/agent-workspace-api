@@ -267,6 +267,13 @@ def test_error_messages_are_templates_too(api):
     }
 
 
+def test_without_allowed_hosts_any_host_may_be_published(api, monkeypatch):
+    save(api, "backends", "orders", BACKEND | {"base_url": "https://anywhere.example.net"})
+    assert fields(publish(api, "backends", "orders")) == ["base_url"]  # config.test.yaml restricts
+    monkeypatch.setattr(settings.catalog, "allowed_hosts", [])  # the default in config.yaml
+    assert published_ok(api, "backends", "orders")["published"]["base_url"] == "https://anywhere.example.net"
+
+
 def test_a_tool_cannot_be_published_before_its_backend(api):
     save(api, "backends", "orders", BACKEND)
     save(api, "tools", "orders_get", TOOL)

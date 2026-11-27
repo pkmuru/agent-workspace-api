@@ -111,7 +111,7 @@ class BackendSpec(Spec):
 
     name: CatalogName
     base_url: Annotated[str, AfterValidator(absolute_http_url)] = Field(
-        description="Absolute http(s) URL, without a trailing /. Its host must be in catalog.allowed_hosts."
+        description="Absolute http(s) URL, no trailing /. Its host must be in catalog.allowed_hosts, if set."
     )
     auth: BackendAuth = Field(
         default="obo",

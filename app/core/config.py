@@ -70,7 +70,7 @@ Gpn = Annotated[str, BeforeValidator(quoted), Field(min_length=1)]
 class CatalogSettings(BaseModel):
     model_config = NO_UNKNOWN_KEYS
 
-    # Lowercase, as urllib reports a URL's host.
+    # Lowercase, as urllib reports a URL's host. Empty: any host.
     allowed_hosts: list[Annotated[str, Field(min_length=1), AfterValidator(str.lower)]]
     admin_users: list[Gpn]
 

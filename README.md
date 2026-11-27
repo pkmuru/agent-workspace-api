@@ -70,7 +70,7 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `database.host`, `.port`, `.name`, `.user` | The PostgreSQL server |
 | `database.ssl_mode` | `prefer`; `require` for Azure Database for PostgreSQL |
 | `database.schema_name` | The schema with the app's tables (`staat`); the app's only search path |
-| `catalog.allowed_hosts` | Hosts a backend's `base_url` may name; checked on publish. `config.dev.yaml`: `localhost`, `127.0.0.1` |
+| `catalog.allowed_hosts` | Optional. Empty (the default): a backend's `base_url` may name any host. Not empty: only these hosts, checked on publish |
 | `catalog.admin_users` | GPNs of the people who may change, publish and delete catalog entries, **in quotes** (`['12345678', '012323']`): a GPN can start with 0, so an unquoted number stops the start |
 | `user_claims.gpn` | Name of the access token claim that holds the user's GPN (`user_gpn`); see [The tool catalog](#the-tool-catalog) |
 | `cors_origins` | List of the web app's origins |
@@ -201,8 +201,8 @@ same document, so the two sides cannot drift apart unnoticed.
 **Draft, then publish.** `PUT` saves a draft and checks single fields only, so a half-finished
 tool can be saved. Publishing checks the rest and answers 422 with every problem at once:
 
-- backend: the host of `base_url` is in `catalog.allowed_hosts`; `obo` and `app` have scopes;
-  `api_key` has `api_key_ref`.
+- backend: the host of `base_url` is in `catalog.allowed_hosts` (only when that list is not
+  empty); `obo` and `app` have scopes; `api_key` has `api_key_ref`.
 - tool: its backend exists and is published; `input_schema` is a valid JSON Schema; `select`
   is a valid JMESPath expression; every `{x}` in `path` and every `${args.x}` in the templates
   (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`; a template
@@ -422,10 +422,9 @@ To Azure App Service (Linux) as a zip with everything the app needs; App Service
   Optional: `WEB_CONCURRENCY=2` runs two worker processes instead of one (uvicorn reads it); a
   common start is one or two per CPU core of the App Service plan.
 - Health check path: `/healthz`.
-- Fill in `config.prod.yaml` (database host, the web app's origin, `catalog.allowed_hosts`) and
-  create the tables (see [Database tables](#database-tables)). `catalog.allowed_hosts` is per
-  environment: the hosts of that environment's backends. While it is empty, no backend can be
-  published, so the MCP server gets no catalog tools.
+- Fill in `config.prod.yaml` (database host, the web app's origin) and create the tables
+  (see [Database tables](#database-tables)). Optionally set `catalog.allowed_hosts` there to
+  restrict the hosts a catalog backend may point at; unset, any host may be published.
 
 **Each deploy**, one of two zips:
 

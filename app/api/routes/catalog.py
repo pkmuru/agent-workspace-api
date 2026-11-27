@@ -181,7 +181,8 @@ def parse(kind: Kind, draft: dict[str, Any]) -> tuple[BackendSpec | ToolSpec | N
 def backend_problems(spec: BackendSpec) -> list[dict[str, str]]:
     problems = []
     host = urlparse(spec.base_url).hostname
-    if host not in settings.catalog.allowed_hosts:
+    # An empty catalog.allowed_hosts (the default) allows any host.
+    if settings.catalog.allowed_hosts and host not in settings.catalog.allowed_hosts:
         problems.append(problem("base_url", f"The host {host} is not in catalog.allowed_hosts."))
     if spec.auth in ("obo", "app") and not spec.scopes:
         problems.append(problem("scopes", f"auth {spec.auth} needs at least one scope."))
