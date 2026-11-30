@@ -80,6 +80,8 @@ def test_api_docs_describe_the_routes(anonymous):
         "/api/catalog/{kind}/{name}/unpublish",
         "/api/catalog/{kind}/{name}/revisions",
         "/api/catalog/{kind}/{name}/revisions/{version}/restore",
+        "/api/catalog/openapi/operations",
+        "/api/catalog/openapi/tool",
         "/api/catalog/published",
     }
     assert paths["/api/people"]["get"]["security"] == [{"HTTPBearer": []}]

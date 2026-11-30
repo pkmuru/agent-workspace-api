@@ -99,6 +99,8 @@ Everything under `/api` needs `Authorization: Bearer <Entra access token>`. Erro
 | `POST /api/catalog/{kind}/{name}/unpublish` | **Admin.** The MCP server stops serving it; the draft stays. A backend that a published tool uses: 409 |
 | `GET /api/catalog/{kind}/{name}/revisions` | `{items: [{version, spec, publishedBy, publishedByName, publishedAt}]}`, newest first |
 | `POST /api/catalog/{kind}/{name}/revisions/{version}/restore` | **Admin.** That revision becomes the draft (also of a deleted entry); publish it to serve it |
+| `POST /api/catalog/openapi/operations` `{spec}` | **Admin.** The endpoints of an OpenAPI 3 spec (JSON or YAML text, at most 5 MB): `{title, version, server, security, suggestedBackend, operations: [{id, method, path, operationId, summary, tags, deprecated, toolName, unsupported}]}`. Nothing is stored. A spec it cannot read: 422 with the reason |
+| `POST /api/catalog/openapi/tool` `{spec, operation, backend}` | **Admin.** One endpoint (`operation`: its `id`, `GET /orders/{id}`) as `{tool: ToolSpec, warnings}`, naming `backend`, which need not exist yet. Nothing is stored; the web app saves it with `PUT /api/catalog/tools/{name}`. Unknown or unsupported endpoint: 422 |
 | `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools}`: what is published and enabled (a tool only with its backend). `ETag`; 304 to a matching `If-None-Match` |
 | `GET /healthz` | The process is up (liveness probe, no sign-in) |
 | `GET /readyz` | The database answers, else 503 (readiness probe, no sign-in) |
@@ -118,8 +120,10 @@ app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep, Catalo
 app/api/routes/          health.py, people.py, projects.py, catalog.py
 app/models.py            the tables' columns (SQLAlchemy)
 app/schemas.py           request and response bodies (Pydantic, camelCase JSON), and the catalog specs
+app/catalog_openapi.py   import from OpenAPI: one endpoint of a spec as a catalog tool
 app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
+sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
 config.yaml, config.<env>.yaml   settings, no passwords
 scripts/build_zip.py     builds the zip for Azure App Service; startup.sh starts it there
 tests/                   tests/data/catalog.example.json: the catalog contract, shared with the MCP server
@@ -159,6 +163,7 @@ tests/                   tests/data/catalog.example.json: the catalog contract, 
 | Database | SQLAlchemy 2 (async) + psycopg 3 | The standard toolkit; psycopg 3 is one driver for sync and async code. SQLModel was tried and left out: the type checker then needs `col(...)` around most columns |
 | Incoming tokens | PyJWT + FastAPI's `HTTPBearer` | Microsoft's guidance for Python web APIs is to validate the token in the API; PyJWT is what FastAPI's docs use (python-jose is unmaintained) |
 | Tokens for other APIs | MSAL Python (`msal`) | Microsoft's official library for the on-behalf-of flow |
+| Import from OpenAPI | FastMCP's OpenAPI parser (`fastmcp`), PyYAML | The parser behind `FastMCP.from_openapi`, which the MCP server already uses (same pin): it resolves `$ref`s and flattens parameters and body into one argument schema. There is no lean library for that part; validators (openapi-spec-validator) and models (openapi-pydantic) would leave it to our own code |
 | Catalog checks | jmespath, jsonschema | The reference Python libraries for JMESPath and JSON Schema; only used to check a tool before it is published |
 | API docs | scalar-fastapi | Scalar's own package; the page script's version is pinned |
 | Tooling | uv, Ruff, ty, pytest | uv, Ruff and pytest are the current standards. ty (from Astral, like uv and Ruff) is chosen for speed; it is beta, so `uv.lock` pins it |
@@ -214,6 +219,21 @@ key other than the MCP hints `title`, `readOnlyHint`, `destructiveHint`, `idempo
 a plain `{name}`. The MCP server skips a record it cannot read, so what passes here must be
 readable there; `tests/data/catalog.mcp.example.json` (a copy of the MCP server's example) is
 checked against these models.
+
+**Import from OpenAPI.** The web app's import page lists the endpoints of an OpenAPI 3 spec
+(`POST /openapi/operations`) and turns the one the admin chooses into a tool
+(`POST /openapi/tool`); it then saves it as a draft with `PUT`, like any other. Nothing else is
+stored, not the spec either. The tool may name a backend that does not exist yet: publishing
+checks the backend, not the draft. `app/catalog_openapi.py` uses FastMCP's OpenAPI parser (what
+`FastMCP.from_openapi` uses) for the schema work: `$ref`s, OpenAPI schemas as JSON Schema, and the
+parameters and the JSON body's properties flattened into one `input_schema`. Its map of where
+each argument goes becomes the templates: `{order-id}` in the path becomes the argument
+`order_id`, a query parameter `query: {"pageSize": "${args.pageSize}"}`, a body property
+`body: {"title": "${args.title}"}`; a body that is not an object is one argument. Left out, with
+a warning: cookies, and the `Authorization`, `Accept` and `Content-Type` headers. An endpoint
+with a body that is not JSON (multipart, form) or another method (HEAD) cannot be imported.
+What publishing would still refuse comes back as a warning, and so does a `$ref` that points
+nowhere (FastMCP leaves out the parameter or body that uses it and only logs it).
 
 To roll back, restore a revision into the draft and publish it. `GET /published` sends only
 what is published **and** enabled, and a tool only when its backend is sent too (a tool whose

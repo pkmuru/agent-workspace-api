@@ -22,6 +22,10 @@ dependencies = [
     # The tool catalog: checks a tool's `select` (JMESPath) and `input_schema` (JSON Schema) before publishing.
     "jmespath>=1.1",
     "jsonschema>=4.26",
+    # Import from OpenAPI: FastMCP's OpenAPI parser (what FastMCP.from_openapi uses) and YAML specs.
+    # Same pin as the MCP server: minor releases remove APIs; upgrade on purpose, run the tests.
+    "fastmcp>=4.2,<4.3",
+    "pyyaml>=6.0",
 ]
 
 [dependency-groups]

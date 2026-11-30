@@ -36,7 +36,16 @@ from sqlalchemy import Row, Select, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert  # PostgreSQL's INSERT: it also knows ON CONFLICT
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import CatalogAdminDep, CurrentUserDep, SessionDep, catalog_edit_refusal, get_catalog_reader
+from app import catalog_openapi
+from app.api.deps import (
+    CatalogAdminDep,
+    CurrentUserDep,
+    SessionDep,
+    catalog_edit_refusal,
+    get_catalog_reader,
+    require_catalog_admin,
+)
+from app.catalog_openapi import OpenApiError
 from app.core.config import settings
 from app.core.security import CurrentUser
 from app.models import CatalogBackend, CatalogRevision, CatalogTool
@@ -48,6 +57,10 @@ from app.schemas import (
     CatalogEntryList,
     CatalogRevisionList,
     CatalogRevisionOut,
+    OpenApiOperationList,
+    OpenApiSpecIn,
+    OpenApiTool,
+    OpenApiToolIn,
     PublishedCatalog,
     ToolSpec,
 )
@@ -441,6 +454,35 @@ async def restore_revision(
     if spec is None:
         raise not_found("Revision")
     return await save_draft(session, catalog.table, name, spec, admin)
+
+
+# ---- Import from OpenAPI (app/catalog_openapi.py) --------------------------------------------
+# Plain `def`: parsing a large spec is CPU work, so FastAPI runs these on a worker thread.
+
+
+def unreadable(exc: OpenApiError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+
+
+@router.post("/openapi/operations", dependencies=[Depends(require_catalog_admin)])
+def openapi_operations(body: OpenApiSpecIn) -> OpenApiOperationList:
+    """The endpoints of an OpenAPI 3 spec, for the web app's import. Nothing is stored."""
+    try:
+        return catalog_openapi.list_operations(body.spec)
+    except OpenApiError as exc:
+        raise unreadable(exc) from exc
+
+
+@router.post("/openapi/tool", dependencies=[Depends(require_catalog_admin)])
+def openapi_tool(body: OpenApiToolIn) -> OpenApiTool:
+    """One endpoint as a tool spec that names `backend`, which need not exist yet. Nothing is
+    stored. What publishing would still refuse comes back as warnings: a draft may be unfinished."""
+    try:
+        result = catalog_openapi.to_tool(body.spec, body.operation, body.backend)
+    except OpenApiError as exc:
+        raise unreadable(exc) from exc
+    result.warnings += [f"{p['field']}: {p['message']}" for p in tool_problems(result.tool)]
+    return result
 
 
 @published_router.get("/published", dependencies=[Depends(get_catalog_reader)])

@@ -268,6 +268,48 @@ class CatalogRevisionList(ApiModel):
     items: list[CatalogRevisionOut] = Field(description="Newest first.")
 
 
+# ---- Import from OpenAPI (app/catalog_openapi.py): nothing is stored --------------------------
+
+
+class OpenApiSpecIn(ApiModel):
+    spec: str = Field(description="An OpenAPI 3.0 or 3.1 document, as JSON or YAML text (at most 5 MB).")
+
+
+class OpenApiToolIn(OpenApiSpecIn):
+    operation: str = Field(description='The endpoint, as `id` from /openapi/operations: "GET /orders/{id}".')
+    backend: CatalogName = Field(description="The backend the tool names. It need not exist yet.")
+
+
+class OpenApiOperation(ApiModel):
+    """One endpoint of the spec."""
+
+    id: str = Field(description='"<METHOD> <path>", e.g. "GET /orders/{id}".')
+    method: str
+    path: str
+    operation_id: str | None
+    summary: str | None
+    tags: list[str]
+    deprecated: bool
+    tool_name: str = Field(description="`<group>_<name>` the tool would get.")
+    unsupported: str | None = Field(description="Why it cannot become a tool; null when it can.")
+
+
+class OpenApiOperationList(ApiModel):
+    title: str
+    version: str
+    server: str | None = Field(description="The spec's first server URL, its variables filled in.")
+    security: list[str] = Field(
+        description="Hints for the backend's sign-in, from the spec's security schemes."
+    )
+    suggested_backend: str = Field(description="A backend name made from the title.")
+    operations: list[OpenApiOperation]
+
+
+class OpenApiTool(ApiModel):
+    tool: ToolSpec = Field(description="Ready to save with PUT /api/catalog/tools/{group}_{name}.")
+    warnings: list[str] = Field(description="What to check before publishing.")
+
+
 class PublishedCatalog(BaseModel):
     """What the MCP server fetches: every published and enabled backend and tool."""
 
