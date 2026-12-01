@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 from sqlalchemy.exc import IntegrityError
 
-from app.schemas import PublishedSkills, SkillRevisionOut
+from app.schemas import RESERVED_SKILL_NAMES, PublishedSkills, SkillRevisionOut
 
 EXAMPLE = Path(__file__).parent / "data" / "skills.example.json"
 
@@ -107,6 +107,17 @@ def test_names_must_be_lowercase_words_with_hyphens(api):
     ]
 
 
+def test_every_fixed_path_under_skills_is_a_reserved_name(anonymous):
+    """A new route such as /api/skills/import must also go into RESERVED_SKILL_NAMES; otherwise a
+    skill called "import" could be saved and then never be opened."""
+    fixed = set()
+    for path in anonymous.get("/openapi.json").json()["paths"]:
+        parts = path.split("/")  # "/api/skills/agents/{agent_id}" -> ["", "api", "skills", "agents", ...]
+        if len(parts) > 3 and parts[2] == "skills" and not parts[3].startswith("{"):
+            fixed.add(parts[3])
+    assert fixed == set(RESERVED_SKILL_NAMES)
+
+
 def test_file_paths_must_stay_inside_the_skill(api):
     for path in (
         "../secrets.md",
@@ -136,6 +147,48 @@ def test_linked_tools_are_tool_names_each_once(api):
     # Any well-formed name is fine: the tool may be one of the MCP server's own, not in the catalog.
     tools = ["contacts_search", "Insights-Get", *(f"tool_{n}" for n in range(18))]
     assert save(api, CONTACTS | {"tools": tools})["draft"]["tools"] == tools  # in the order given
+
+
+def test_text_that_postgresql_cannot_store_is_refused_not_a_500(api):
+    """Pasted text can hold a NUL character, or half of an emoji (a lone surrogate)."""
+
+    def put_raw(spec: dict[str, Any]):
+        # As raw JSON: the test client itself cannot encode a lone surrogate.
+        headers = ADMIN | {"Content-Type": "application/json"}
+        return api.put("/api/skills/contacts", content=json.dumps(spec), headers=headers)
+
+    wrong = {
+        "instructions": CONTACTS | {"instructions": "Step 1\u0000"},
+        "description": CONTACTS | {"description": "Half an emoji \ud83d"},
+        "files.references/a.md": CONTACTS | {"files": {"references/a.md": "a\u0000b"}},
+        "files": CONTACTS | {"files": {"a\u0000.md": "text"}},  # in a path
+    }
+    for where, spec in wrong.items():
+        response = put_raw(spec)
+        assert response.status_code == 422, where
+        assert response.json()["detail"][0]["msg"].startswith(f"Value error, {where}: has a character"), where
+    # Whole emoji, other scripts and line breaks are fine.
+    fine = "Grüezi 👋 你好\r\n\tdone"
+    assert save(api, CONTACTS | {"instructions": fine})["draft"]["instructions"] == fine
+
+
+def test_the_list_does_not_need_the_large_texts(api):
+    """The list is built from small values that PostgreSQL picks out, at any size of skill."""
+    big = "x" * 100_000
+    large = CONTACTS | {"instructions": big, "files": {f"file-{n}.md": big for n in range(20)}}
+    save(api, large)  # about 2 MB
+    assert [(s["name"], s["state"]) for s in api.get("/api/skills").json()["items"]] == [
+        ("contacts", "draft")
+    ]
+    published_ok(api, "contacts")
+    assert api.get("/api/skills").json()["items"][0]["state"] == "published"
+    save(api, large | {"instructions": big[:-1] + "y"})  # one character differs
+    listed = api.get("/api/skills").json()["items"][0]
+    assert (listed["state"], listed["tools"]) == ("changed", ["contacts_search"])
+    assert len(api.get("/api/skills").content) < 2000
+    # The detail agrees with the list, and has the texts.
+    entry = api.get("/api/skills/contacts").json()
+    assert (entry["state"], len(entry["draft"]["files"])) == ("changed", 20)
 
 
 def test_sizes_are_limited(api):
@@ -338,6 +391,18 @@ def test_set_replace_and_delete_an_agents_defaults(api):
     assert api.delete(url, headers=ADMIN).status_code == 204
     assert api.delete(url, headers=ADMIN).status_code == 404
     assert [a["agentId"] for a in api.get("/api/skills/agents").json()["items"]] == ["helpdesk"]
+
+
+def test_an_agent_id_has_plain_characters_only(api, sign):
+    save(api, CONTACTS)
+    for agent_id in ("workspace", "Helpdesk.v2", "team:agent_1", "0b9c2f4e-7a1d-4c7e-9f52-3a6d8e1b2c4d"):
+        response = api.put(f"/api/skills/agents/{agent_id}", json={"skills": ["contacts"]}, headers=ADMIN)
+        assert response.status_code == 200, agent_id
+    for agent_id in ("a%00b", "a%20b", "-agent", "x" * 129):
+        response = api.put(f"/api/skills/agents/{agent_id}", json={"skills": ["contacts"]}, headers=ADMIN)
+        assert response.status_code == 422, agent_id
+        feed = api.get(f"/api/skills/published?agentId={agent_id}", headers=bearer(sign()))
+        assert feed.status_code == 422, agent_id
 
 
 def test_defaults_must_name_existing_skills(api):

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 
 from app.core.config import settings
-from app.schemas import PublishedCatalog
+from app.schemas import PublishedCatalog, ToolSpec
 
 EXAMPLE = Path(__file__).parent / "data" / "catalog.example.json"
 # A copy of the MCP server's own example (staat-assist-mcp-poc: tests/data/catalog.example.json).
@@ -160,6 +160,48 @@ def test_a_draft_may_be_unfinished_but_its_fields_must_be_valid(api):
     assert api.get("/api/catalog/tools/orders_get").json()["draft"]["backend"] == "later"
 
 
+def test_text_that_postgresql_cannot_store_is_refused_not_a_500(api):
+    # A NUL character, anywhere in a spec, also deep inside a template.
+    wrong = {
+        "description": TOOL | {"description": "Get an order.\u0000"},
+        "body.note.0": TOOL | {"body": {"note": ["a\u0000b"]}},
+    }
+    for where, spec in wrong.items():
+        response = put(api, "tools", "orders_get", spec)
+        assert response.status_code == 422, where
+        assert response.json()["detail"][0]["msg"].startswith(f"Value error, {where}: has a character"), where
+    assert put(api, "backends", "orders", BACKEND | {"headers": {"X-Note": "a\u0000b"}}).status_code == 422
+
+
+def test_free_text_in_a_tool_or_backend_is_limited(api):
+    assert put(api, "tools", "orders_get", TOOL | {"description": "x" * 4001}).status_code == 422
+    assert save(api, "tools", "orders_get", TOOL | {"description": "x" * 4000})["state"] == "draft"
+
+    # One limit for everything else: the whole spec as JSON, wherever the text is.
+    too_large = [
+        TOOL | {"body": {"note": "x" * 50_000}},
+        TOOL | {"errors": [{"status": 404, "message": "x" * 50_000}]},
+        TOOL | {"input_schema": {"type": "object", "properties": {"a": {"description": "x" * 50_000}}}},
+    ]
+    for spec in too_large:
+        response = put(api, "tools", "orders_get", spec)
+        assert response.status_code == 422
+        assert "the tool is too large" in response.json()["detail"][0]["msg"]
+    response = put(api, "backends", "orders", BACKEND | {"headers": {"X-Note": "x" * 50_000}})
+    assert "the backend is too large" in response.json()["detail"][0]["msg"]
+    assert save(api, "tools", "orders_get", TOOL | {"body": {"note": "x" * 40_000}})["state"] == "draft"
+
+
+def test_a_refused_body_is_not_sent_back(api):
+    """A 422 says what is wrong and where; it does not echo megabytes of input."""
+    response = put(api, "tools", "orders_get", TOOL | {"method": "HEAD", "body": {"note": "x" * 60_000}})
+    assert response.status_code == 422
+    assert len(response.content) < 1000
+    for error in response.json()["detail"]:
+        assert set(error) == {"type", "loc", "msg"}
+    assert ["body", "method"] in [error["loc"] for error in response.json()["detail"]]
+
+
 def test_annotations_are_the_mcp_hints_and_unset_ones_are_left_out(api):
     hints = {
         "title": "Get an order",
@@ -263,6 +305,46 @@ def test_publish_reports_every_problem_at_once(api):
     assert ("body", f"${{user.id}}: {plain}") in found
     assert ("sse", "Only allowed with mode sse.") in found
     assert api.get("/api/catalog/tools/orders_get").json()["state"] == "draft"
+
+
+def test_publish_refuses_a_description_longer_than_the_model_accepts(api):
+    """OpenAI and Azure OpenAI refuse a tool description over 1,024 characters. What counts is
+    the text the agent gets: the description plus the "Not for" section and its heading."""
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+
+    save(api, "tools", "orders_get", TOOL | {"description": "x" * 1025})  # a draft may be longer
+    assert problems(publish(api, "tools", "orders_get")) == {
+        (
+            "description",
+            "The description is 1,025 characters; the agents' model accepts at most 1,024 for a tool. "
+            "Shorten it.",
+        )
+    }
+    # 1,000 + a blank line + "Do not use this tool for:" + a line break + 10 = 1,038.
+    save(api, "tools", "orders_get", TOOL | {"description": "x" * 1000, "not_for": "y" * 10})
+    message = (
+        'The description with its "Not for" section is 1,038 characters; the agents\' model accepts at most '
+        "1,024 for a tool. Shorten it."
+    )
+    assert problems(publish(api, "tools", "orders_get")) == {("not_for", message)}
+
+    save(api, "tools", "orders_get", TOOL | {"description": "x" * 986, "not_for": "y" * 10})  # 1,024
+    published_ok(api, "tools", "orders_get")
+    save(api, "tools", "orders_get", TOOL | {"description": "x" * 1024})
+    published_ok(api, "tools", "orders_get")
+
+
+def test_the_description_the_agent_reads_is_joined_as_the_mcp_server_does():
+    # The same strings as in the MCP server's test (tests/test_catalog_specs.py there).
+    assert ToolSpec.model_validate(TOOL).agent_description == "Get an order."
+    assert ToolSpec.model_validate(TOOL | {"not_for": " \n "}).agent_description == "Get an order."
+    spec = ToolSpec.model_validate(
+        TOOL | {"not_for": "  Listing orders: use orders_list instead.\nCancelling.\n"}
+    )
+    assert spec.agent_description == (
+        "Get an order.\n\nDo not use this tool for:\nListing orders: use orders_list instead.\nCancelling."
+    )
 
 
 def test_error_messages_are_templates_too(api):

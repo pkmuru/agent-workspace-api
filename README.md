@@ -81,6 +81,8 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 
 Everything under `/api` needs `Authorization: Bearer <Entra access token>`. Errors are
 `{"detail": "..."}`.
+A body or parameter that does not fit (422) is `{"detail": [{"type", "loc", "msg"}]}`: what is
+wrong and where. The input is not sent back, because a skill can be megabytes.
 
 | Route | Does |
 |---|---|
@@ -259,6 +261,25 @@ tool can be saved. Publishing checks the rest and answers 422 with every problem
   (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`; a template
   holds no other `${...}` (not `${args.x.y}`, not `${args.}`); `sse` only with `mode: sse`.
 
+**Limits on free text.** A tool's `description` has at most 4,000 characters, `not_for` 1,000,
+and a whole tool or backend spec at most 50,000 characters as JSON. That one limit covers
+everything inside it (templates, `input_schema`, error messages, headers), so there is no limit
+per field. The limits are generous on purpose: they stop megabytes stored by accident (a pasted
+log, a huge imported schema), since every tool's description and argument schema go into the
+agent's context. A text with a NUL character (`\u0000`)
+or half of an emoji, which PostgreSQL cannot store, is refused with 422 naming where it is; that
+holds for skills too. A published row that breaks a limit is left out of `GET /published` like
+any other row that no longer fits, so check existing rows before deploying a lower limit.
+
+**At most 1,024 characters for the agent.** OpenAI and Azure OpenAI refuse a request in which
+one tool's description is longer than 1,024 characters, and with it the agent's whole turn
+([Microsoft's function calling guide](https://learn.microsoft.com/azure/foundry/openai/how-to/function-calling)
+states the limit; it belongs to the API, not to a model version). So publishing checks the text
+the agent gets: the description plus, when there is one, the "Not for" section with its heading
+(28 characters more). A draft may be longer; publishing it answers 422. The number is
+`AGENT_DESCRIPTION_MAX` in `app/schemas.py`. Tools published before this check are still
+served as they are: find them with the query under [Database tables](#database-tables).
+
 A draft is refused (422) already when a single field is wrong, for example `annotations` with a
 key other than the MCP hints `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`,
 `openWorldHint`, an `errors[].status` outside 300 to 599, or a `path` placeholder that is not
@@ -353,6 +374,11 @@ same.
 - `files`: at most 20, each at most 100,000 characters. A path is relative, with `/` between its
   parts, without `..`, and not `SKILL.md` (that is `instructions`).
 - `tools`: the tools the skill uses, at most 20, each once, as the agent sees them (see below).
+
+**Large texts.** A skill can be about 2 MB (the limits above, all used). Only two answers carry
+the texts: `GET /api/skills/{name}` (the draft and the published bundle) and one revision. The
+list, the history, the deleted skills and the agents' feed read small values only, which
+PostgreSQL picks out of the JSON itself, so they stay quick however large the skills are.
 
 **Linked tools.** A skill lists the tools it uses by the names the agent sees: a catalog tool's
 `<group>_<name>` (`contacts_search`), or one of the MCP server's own tools. A name has letters,
@@ -514,6 +540,15 @@ If the app connects as a different user from the one that made the tables, that 
 `agent_skill_defaults`), and only `SELECT, INSERT` on `skill_revisions`: a published skill
 revision must never change, because conversations pin it. (Connecting as the tables' owner
 skips these limits, so prefer a separate app user.)
+Published tools whose description is longer than the agents' model accepts (they were
+published before that check existed, and break the agent's requests):
+
+```sql
+SELECT name, length(published->>'description') AS description, length(published->>'not_for') AS not_for
+FROM catalog_tools
+WHERE length(published->>'description') + coalesce(length(published->>'not_for') + 28, 0) > 1024;
+```
+
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
 `app/models.py`. The tests create their tables from `sql/schema.sql`, so a broken file fails

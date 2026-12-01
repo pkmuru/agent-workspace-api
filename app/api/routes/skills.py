@@ -25,6 +25,13 @@ Who may do what, as in the tool catalog (app/api/routes/catalog.py):
 
 Every change is committed by its route. After a change, the route reads the skill again with
 read_entry(), so the answer always shows what is stored.
+
+Two things that may look odd at first:
+- Some routes take `admin: CatalogAdminDep` and never use `admin`. Asking for it is the check:
+  FastAPI answers 403 before the route runs when the caller is not a catalog admin.
+- A fixed path under /api/skills ("agents", "deleted", "published") must be declared before
+  `/{name}`, and added to RESERVED_SKILL_NAMES in app/schemas.py so no skill can take that name.
+  A test (tests/test_skills.py) fails when a new fixed path is not reserved.
 """
 
 from typing import Annotated, Any
@@ -65,40 +72,72 @@ published_router = APIRouter(prefix="/skills", tags=["skills"])
 
 Name = Annotated[str, Path(pattern=SKILL_NAME_PATTERN, max_length=64)]
 Version = Annotated[int, Path(ge=1)]
-AgentId = Annotated[str, Path(min_length=1, max_length=128)]
+# An agent's id, as the agent sends it: a graph id ("workspace") or a UUID. Letters, digits and
+# . _ : - only, so nothing odd from a URL reaches the database.
+AGENT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+AgentId = Annotated[str, Path(pattern=AGENT_ID_PATTERN, max_length=128)]
 
 
 # ---- Reading skills --------------------------------------------------------------------------
 
-
-def with_published_bundle() -> Select:
-    """A query for skills, each with the bundle of its published revision (None when the skill
-    is not published). Add `.where(...)` and `.order_by(...)` as needed."""
-    # An outer join: a skill that is not published has no revision to join, and it must still
-    # be in the result (with None for the bundle). A plain join would leave it out.
-    return select(Skill, SkillRevision.bundle).outerjoin(
-        SkillRevision,
-        and_(SkillRevision.name == Skill.name, SkillRevision.version == Skill.published_revision),
-    )
+# How a skill's row finds its published revision: the condition (ON ...) of the joins below.
+PUBLISHED_REVISION = and_(SkillRevision.name == Skill.name, SkillRevision.version == Skill.published_revision)
 
 
-def skill_state(draft: dict[str, Any], published: dict[str, Any] | None) -> SkillState:
+def skill_state(is_published: bool, draft_is_published: bool) -> SkillState:
     """draft: nothing is published; published: the draft is what is published; changed: the
     draft differs from what is published."""
-    if published is None:
+    if not is_published:
         return "draft"
-    if published == draft:
+    if draft_is_published:
         return "published"
     return "changed"
 
 
-def summary(skill: Skill, published: dict[str, Any] | None) -> SkillSummary:
-    """The skill as the list shows it. `published` is the bundle of its published revision."""
-    return SkillSummary(
+def summaries_query() -> Select:
+    """A query for the list of skills: one row per skill, by name, with small values only.
+
+    A skill's instructions and files can be megabytes, so the list does not load them.
+    PostgreSQL itself takes the description and the tools out of the draft's JSON, and compares
+    the draft with the published bundle (`draft_is_published`)."""
+    # An outer join: a skill that is not published has no revision to join, and it must still
+    # be in the result. A plain join would leave it out.
+    return (
+        select(
+            Skill.name,
+            Skill.draft["description"].astext.label("description"),
+            Skill.draft["tools"].label("tools"),
+            (Skill.draft == SkillRevision.bundle).label("draft_is_published"),
+            Skill.published_revision,
+            Skill.updated_by,
+            Skill.updated_by_name,
+            Skill.updated_at,
+            Skill.published_by,
+            Skill.published_by_name,
+            Skill.published_at,
+        )
+        .outerjoin(SkillRevision, PUBLISHED_REVISION)
+        .order_by(Skill.name)
+    )
+
+
+async def read_entry(session: AsyncSession, name: str) -> SkillEntry:
+    """The skill as the admins see it, with its draft and its published bundle, or 404."""
+    # An outer join, as in summaries_query: `published` is None when the skill is not published.
+    query = (
+        select(Skill, SkillRevision.bundle)
+        .outerjoin(SkillRevision, PUBLISHED_REVISION)
+        .where(Skill.name == name)
+    )
+    row = (await session.execute(query)).one_or_none()
+    if row is None:
+        raise not_found("Skill")
+    skill, published = row
+    return SkillEntry(
         name=skill.name,
         description=skill.draft.get("description", ""),
         tools=skill.draft.get("tools", []),
-        state=skill_state(skill.draft, published),
+        state=skill_state(is_published=published is not None, draft_is_published=published == skill.draft),
         published_revision=skill.published_revision,
         updated_by=skill.updated_by,
         updated_by_name=skill.updated_by_name,
@@ -106,18 +145,9 @@ def summary(skill: Skill, published: dict[str, Any] | None) -> SkillSummary:
         published_by=skill.published_by,
         published_by_name=skill.published_by_name,
         published_at=skill.published_at,
+        draft=skill.draft,
+        published=published,
     )
-
-
-async def read_entry(session: AsyncSession, name: str) -> SkillEntry:
-    """The skill as the admins see it (the summary, the draft and the published bundle), or 404."""
-    result = await session.execute(with_published_bundle().where(Skill.name == name))
-    row = result.one_or_none()
-    if row is None:
-        raise not_found("Skill")
-    skill, published = row
-    # model_dump() gives the summary's fields by name; the entry adds the two bodies.
-    return SkillEntry(**summary(skill, published).model_dump(), draft=skill.draft, published=published)
 
 
 # ---- Changing skills -------------------------------------------------------------------------
@@ -249,10 +279,7 @@ async def published_items(session: AsyncSession) -> list[PublishedSkill]:
     # so the instructions and files are not loaded on every poll.
     query = (
         select(Skill.name, SkillRevision.version, SkillRevision.description)
-        .join(
-            SkillRevision,
-            and_(SkillRevision.name == Skill.name, SkillRevision.version == Skill.published_revision),
-        )
+        .join(SkillRevision, PUBLISHED_REVISION)
         .order_by(Skill.name)
     )
     items = []
@@ -291,10 +318,24 @@ async def default_skills(
 @router.get("")
 async def list_skills(session: SessionDep) -> SkillSummaryList:
     """Every skill, by name, without its instructions and files."""
-    rows = await session.execute(with_published_bundle().order_by(Skill.name))
     items = []
-    for skill, published in rows:
-        items.append(summary(skill, published))
+    for row in await session.execute(summaries_query()):
+        is_published = row.published_revision is not None
+        item = SkillSummary(
+            name=row.name,
+            description=row.description or "",
+            tools=row.tools or [],
+            # draft_is_published is NULL (None) for a skill that is not published.
+            state=skill_state(is_published, draft_is_published=row.draft_is_published is True),
+            published_revision=row.published_revision,
+            updated_by=row.updated_by,
+            updated_by_name=row.updated_by_name,
+            updated_at=row.updated_at,
+            published_by=row.published_by,
+            published_by_name=row.published_by_name,
+            published_at=row.published_at,
+        )
+        items.append(item)
     return SkillSummaryList(items=items)
 
 
@@ -303,22 +344,30 @@ async def list_deleted_skills(session: SessionDep) -> DeletedSkillList:
     """Deleted skills that were published once, by name, each with its newest revision: restore
     one of their revisions to bring them back. (A skill that was never published leaves nothing
     behind when it is deleted.)"""
-    # Revisions of names that have no skill row any more. DISTINCT ON (name) keeps the first row
-    # of each name, and the ORDER BY puts the newest revision first.
+    # The revisions of names that have no skill row any more: per name, the newest first. Only
+    # small columns are read, not the bundles.
     query = (
-        select(SkillRevision)
+        select(
+            SkillRevision.name,
+            SkillRevision.version,
+            SkillRevision.description,
+            SkillRevision.published_by_name,
+            SkillRevision.published_at,
+        )
         .where(SkillRevision.name.not_in(select(Skill.name)))
-        .distinct(SkillRevision.name)
         .order_by(SkillRevision.name, SkillRevision.version.desc())
     )
-    items = []
-    for revision in await session.scalars(query):
+    items: list[DeletedSkill] = []
+    for row in await session.execute(query):
+        # A name's newest revision comes first and is the one to show; skip its older ones.
+        if items and items[-1].name == row.name:
+            continue
         deleted = DeletedSkill(
-            name=revision.name,
-            description=revision.description,
-            last_revision=revision.version,
-            published_by_name=revision.published_by_name,
-            published_at=revision.published_at,
+            name=row.name,
+            description=row.description,
+            last_revision=row.version,
+            published_by_name=row.published_by_name,
+            published_at=row.published_at,
         )
         items.append(deleted)
     return DeletedSkillList(items=items)
@@ -441,6 +490,8 @@ async def list_revisions(name: Name, session: SessionDep) -> SkillRevisionList:
     )
     items = []
     for row in await session.execute(query):
+        # A row has the selected columns as attributes (row.version, ...), which is all
+        # model_validate needs to fill the fields of the same names.
         items.append(SkillRevisionInfo.model_validate(row))
     return SkillRevisionList(items=items)
 
@@ -466,7 +517,7 @@ async def restore_revision(
 async def published_skills(
     session: SessionDep,
     response: Response,
-    agent_id: Annotated[str | None, Query(alias="agentId", max_length=128)] = None,
+    agent_id: Annotated[str | None, Query(alias="agentId", pattern=AGENT_ID_PATTERN, max_length=128)] = None,
     if_none_match: Annotated[str | None, Header()] = None,
 ) -> PublishedSkills:
     """What the agent polls: every published skill (name, description, published revision), and

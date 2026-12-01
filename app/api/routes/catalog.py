@@ -49,6 +49,7 @@ from app.core.config import settings
 from app.core.security import CurrentUser
 from app.models import CatalogBackend, CatalogRevision, CatalogTool
 from app.schemas import (
+    AGENT_DESCRIPTION_MAX,
     PATH_PLACEHOLDER,
     BackendSpec,
     CatalogAccess,
@@ -233,6 +234,17 @@ def tool_problems(spec: ToolSpec) -> list[dict[str, str]]:
             problems.append(problem("select", f"Not a valid JMESPath expression: {exc}"))
     if spec.sse is not None and spec.mode != "sse":
         problems.append(problem("sse", "Only allowed with mode sse."))
+
+    # The model API refuses a longer tool description, and with it the agent's whole request.
+    length = len(spec.agent_description)
+    if length > AGENT_DESCRIPTION_MAX:
+        field = "not_for" if spec.not_for else "description"
+        what = 'The description with its "Not for" section' if spec.not_for else "The description"
+        message = (
+            f"{what} is {length:,} characters; the agents' model accepts at most "
+            f"{AGENT_DESCRIPTION_MAX:,} for a tool. Shorten it."
+        )
+        problems.append(problem(field, message))
     return problems
 
 

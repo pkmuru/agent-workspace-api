@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from scalar_fastapi import AgentScalarConfig, add_scalar_reference
@@ -52,6 +53,17 @@ async def database_unavailable(request: Request, exc: Exception) -> JSONResponse
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "The database is unavailable."},
     )
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """A body or parameter that does not fit its model: 422 saying what is wrong and where, as
+    FastAPI does by default, but without sending the input back. A skill can be megabytes, and
+    an input with a broken character could not be sent back as JSON at all."""
+    problems = []
+    for error in exc.errors():
+        problems.append({"type": error["type"], "loc": error["loc"], "msg": error["msg"]})
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content={"detail": problems})
 
 
 # The probes need no sign-in; everything under /api does. The published_routers check the token

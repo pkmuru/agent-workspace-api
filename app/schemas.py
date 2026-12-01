@@ -84,9 +84,56 @@ class ProjectList(ApiModel):
 # checked on publish (app/api/routes/catalog.py).
 
 
+def can_be_stored(text: str) -> bool:
+    """Whether PostgreSQL can store the text. It cannot store a NUL character (\\u0000), and
+    not half of a surrogate pair either (a broken emoji), which is not valid UTF-8. Pasted text
+    sometimes has them, and without this check the save would fail with a 500."""
+    if "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def unstorable_text_path(value: Any, path: str = "") -> str | None:
+    """Where in a JSON value (a spec as it arrives) there is a text that cannot be stored, such
+    as "files.references/api.md"; None when every text is fine. It looks at every text, however
+    deep: the function calls itself for what is inside an object or a list."""
+    if isinstance(value, str):
+        return None if can_be_stored(value) else path
+    if isinstance(value, dict):
+        for key, item in value.items():
+            inside = f"{path}.{key}" if path else str(key)
+            if isinstance(key, str) and not can_be_stored(key):
+                return path or "a field name"
+            found = unstorable_text_path(item, inside)
+            if found is not None:
+                return found
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            found = unstorable_text_path(item, f"{path}.{index}")
+            if found is not None:
+                return found
+    return None
+
+
 class Spec(BaseModel):
     # A misspelt field is an error instead of being ignored (and lost).
     model_config = ConfigDict(extra="forbid")
+
+    # mode="before": runs on the JSON as it arrives, before the fields are checked.
+    @model_validator(mode="before")
+    @classmethod
+    def only_text_that_can_be_stored(cls, data: Any) -> Any:
+        where = unstorable_text_path(data)
+        if where is not None:
+            raise ValueError(
+                f"{where}: has a character that cannot be stored (a NUL character, or half of an "
+                "emoji). Remove it and save again."
+            )
+        return data
 
 
 # Lowercase letters, digits and "_", starting with a letter: as the MCP server names tools.
@@ -94,6 +141,22 @@ CatalogName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$", max
 
 # Many agents accept tool names up to 64 characters.
 TOOL_NAME_MAX = 64
+
+# Limits on the free text of a tool or backend, in characters. They are generous: the point is
+# that nobody stores megabytes by accident (a pasted log, a huge imported schema), because every
+# tool's description and argument schema go into the agent's context.
+TOOL_DESCRIPTION_MAX = 4000
+# The whole spec as JSON. One limit for everything inside it (templates, input_schema, error
+# messages, headers), instead of one per field.
+SPEC_JSON_MAX = 50_000
+
+
+def check_spec_size(spec: BaseModel, what: str) -> None:
+    """Raises ValueError when the spec, as JSON, is longer than SPEC_JSON_MAX."""
+    size = len(spec.model_dump_json())
+    if size > SPEC_JSON_MAX:
+        raise ValueError(f"the {what} is too large: {size:,} characters as JSON, at most {SPEC_JSON_MAX:,}")
+
 
 BackendAuth = Literal["obo", "app", "passthrough", "api_key", "none"]
 Seconds = Annotated[float, Field(gt=0)]
@@ -136,6 +199,11 @@ class BackendSpec(Spec):
     )
     enabled: bool = True
 
+    @model_validator(mode="after")
+    def not_too_large(self) -> Self:
+        check_spec_size(self, "backend")
+        return self
+
 
 class SseSpec(Spec):
     """How the MCP server reads a Server-Sent Events stream."""
@@ -158,11 +226,20 @@ def unset(value: object) -> bool:
 
 
 def empty(value: str) -> bool:
+    """For Field(exclude_if=...): leaves a text field out of the JSON while it is empty."""
     return value == ""
 
 
 # The "Not for" section of a tool, in characters.
 NOT_FOR_MAX = 1000
+# Starts the "Not for" section in the description the agent reads (ToolSpec.agent_description).
+# The MCP server and the web app use the same text: change all three together.
+NOT_FOR_HEADING = "Do not use this tool for:"
+# The longest tool description the agents' model API accepts. OpenAI and Azure OpenAI refuse the
+# whole request when one tool's description is longer, so it is checked on publish, on the text
+# the agent gets: the description plus the "Not for" section.
+# https://learn.microsoft.com/azure/foundry/openai/how-to/function-calling
+AGENT_DESCRIPTION_MAX = 1024
 
 
 class ToolAnnotations(Spec):
@@ -187,10 +264,14 @@ class ToolSpec(Spec):
 
     name: CatalogName
     group: CatalogName
-    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    description: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=TOOL_DESCRIPTION_MAX)
+    ]
     # MCP has no field for this: the MCP server adds it to the description the agent reads, under
-    # "Do not use this tool for:". Left out of the JSON when empty, so an MCP server that does
-    # not know the field yet still loads every tool without one.
+    # "Do not use this tool for:". Left out of the JSON when empty, for two reasons: an MCP
+    # server that does not know the field yet still loads every tool without one, and a tool
+    # published before this field existed does not show as "changed" when its draft is saved
+    # again (the state compares the draft's JSON with the published JSON).
     not_for: Annotated[str, StringConstraints(strip_whitespace=True, max_length=NOT_FOR_MAX)] = Field(
         default="",
         exclude_if=empty,
@@ -240,10 +321,23 @@ class ToolSpec(Spec):
             raise ValueError(f"group_name must be at most {TOOL_NAME_MAX} characters")
         return self
 
+    @model_validator(mode="after")
+    def not_too_large(self) -> Self:
+        check_spec_size(self, "tool")
+        return self
+
     @property
     def tool_name(self) -> str:
         """The name the agent sees, and the tool's name in the catalog."""
         return f"{self.group}_{self.name}"
+
+    @property
+    def agent_description(self) -> str:
+        """The description the agent reads, as the MCP server lists it: the description and,
+        when there is a "Not for" section, a blank line, NOT_FOR_HEADING and that section."""
+        if not self.not_for:
+            return self.description
+        return f"{self.description}\n\n{NOT_FOR_HEADING}\n{self.not_for}"
 
 
 class CatalogEntry(ApiModel):
@@ -357,6 +451,7 @@ AGENT_DEFAULTS_MAX = 50  # skill names per agent
 
 
 def not_reserved(name: str) -> str:
+    """Refuses a skill name that is a path of this API (RESERVED_SKILL_NAMES)."""
     if name in RESERVED_SKILL_NAMES:
         raise ValueError(f"{name!r} cannot be a skill's name: it is a path of this API")
     return name
@@ -390,15 +485,6 @@ SkillText = Annotated[str, StringConstraints(max_length=SKILL_TEXT_MAX)]
 ToolName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$", max_length=TOOL_NAME_MAX)]
 
 
-def each_tool_once(tools: list[str]) -> list[str]:
-    seen = set()
-    for tool in tools:
-        if tool in seen:
-            raise ValueError(f"lists the tool {tool} twice")
-        seen.add(tool)
-    return tools
-
-
 class SkillSpec(Spec):
     """One skill, as the agent loads it. A draft and a published revision both have this shape."""
 
@@ -417,12 +503,23 @@ class SkillSpec(Spec):
         max_length=SKILL_FILES_MAX,
         description='Supporting text files, path -> text: {"references/api.md": "..."}.',
     )
-    tools: Annotated[list[ToolName], AfterValidator(each_tool_once)] = Field(
+    tools: list[ToolName] = Field(
         default=[],
         max_length=SKILL_TOOLS_MAX,
         description='The tools the skill uses, as the agent sees them: ["contacts_search"]. Not '
         "checked against the tool catalog: a tool may also be one of the MCP server's own.",
     )
+
+    @field_validator("tools")
+    @classmethod
+    def each_tool_once(cls, tools: list[str]) -> list[str]:
+        """A tool listed twice is a mistake, so it is refused, not silently dropped."""
+        seen = set()
+        for tool in tools:
+            if tool in seen:
+                raise ValueError(f"lists the tool {tool} twice")
+            seen.add(tool)
+        return tools
 
 
 SkillState = Literal["draft", "published", "changed"]
