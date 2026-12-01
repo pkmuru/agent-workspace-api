@@ -83,3 +83,48 @@ class CatalogRevision(Base):
     published_by: Mapped[str]
     published_by_name: Mapped[str]
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Skill(Base):
+    """One skill. `draft` holds a whole SkillSpec (app/schemas.py) as JSON. `published_revision`
+    is the version in skill_revisions that agents get; None when the skill is not published."""
+
+    __tablename__ = "skills"
+
+    name: Mapped[str] = mapped_column(primary_key=True)
+    draft: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    published_revision: Mapped[int | None]
+    updated_by: Mapped[str]
+    updated_by_name: Mapped[str]
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    published_by: Mapped[str | None]
+    published_by_name: Mapped[str | None]
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SkillRevision(Base):
+    """A published skill, kept for good: conversations pin it by `name` and `version`.
+    `bundle` holds the SkillSpec as it was published; `description` is a copy of its
+    description, so the agents' feed need not load the bundle."""
+
+    __tablename__ = "skill_revisions"
+
+    name: Mapped[str] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    bundle: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    description: Mapped[str]
+    published_by: Mapped[str]
+    published_by_name: Mapped[str]
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AgentSkillDefaults(Base):
+    """The skills an agent uses when the user picks none: skill names, in order."""
+
+    __tablename__ = "agent_skill_defaults"
+
+    agent_id: Mapped[str] = mapped_column(primary_key=True)
+    skills: Mapped[list[str]] = mapped_column(JSONB)
+    updated_by: Mapped[str]
+    updated_by_name: Mapped[str]
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

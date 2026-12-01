@@ -9,16 +9,21 @@ these fixtures (they all set up that same app):
                  sql/schema.sql in a PostgreSQL that the tests start themselves.
 
 A test that takes `api` may also take `schema_url`, the URL of that same schema, to read or write
-rows directly.
+rows directly, and `sign`, to make real access tokens for the routes that check the token
+themselves (GET /api/catalog/published and the skills routes the agents call).
 """
 
 import os
+import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
-from typing import Annotated
+from types import SimpleNamespace
+from typing import Annotated, Any
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 # The app reads its settings when it is imported, so these are set before the imports below:
 # the tests' settings are config.test.yaml, and the password wins over a local .env.
@@ -33,6 +38,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_current_user
+from app.core import security
+from app.core.config import settings
 from app.core.db import get_session
 from app.core.security import CurrentUser
 from app.main import app
@@ -123,3 +130,25 @@ def create_tables(url: URL) -> None:
     with engine.begin() as connection:
         connection.exec_driver_sql(SCHEMA_SQL.read_text())
     engine.dispose()
+
+
+@pytest.fixture
+def sign(monkeypatch) -> Callable[..., str]:
+    """Makes Entra-like access tokens that this API accepts; pass `claim=None` to leave one out.
+    The default is a service's app-only token (the MCP server's, an agent's): no `scp`."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    fake_client = SimpleNamespace(
+        get_signing_key_from_jwt=lambda token: SimpleNamespace(key=key.public_key())
+    )
+    monkeypatch.setattr(security, "jwks_client", fake_client)
+
+    def make(**claims: Any) -> str:
+        payload = {
+            "iss": f"https://login.microsoftonline.com/{settings.entra.tenant_id}/v2.0",
+            "aud": settings.entra.api_audience[0],
+            "exp": int(time.time()) + 300,
+            "oid": "00000000-0000-0000-0000-0000000000cc",  # the service's service principal
+        } | claims
+        return jwt.encode({k: v for k, v in payload.items() if v is not None}, key, algorithm="RS256")
+
+    return make

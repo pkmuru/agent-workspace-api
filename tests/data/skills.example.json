@@ -1,0 +1,34 @@
+{
+  "published": {
+    "version": "9c1d0e4b7a2f63e85d10",
+    "items": [
+      {
+        "name": "client-insights",
+        "description": "Find a client and summarise their recent activity. Use when the user asks about a client by name, client id or phone number.",
+        "revision": 3
+      },
+      {
+        "name": "contacts",
+        "description": "Search contacts. Use when the user asks for someone's email, phone number or office.",
+        "revision": 2
+      }
+    ],
+    "defaultSkills": ["contacts"]
+  },
+  "revision": {
+    "version": 2,
+    "publishedBy": "00000000-0000-0000-0000-0000000000aa",
+    "publishedByName": "Anna Admin",
+    "publishedAt": "2026-11-30T09:15:00Z",
+    "name": "contacts",
+    "bundle": {
+      "name": "contacts",
+      "description": "Search contacts. Use when the user asks for someone's email, phone number or office.",
+      "instructions": "# Contacts\n\n1. Call `contacts_search` with the name the user gave.\n2. Several matches: ask which one, listing name and department.\n3. Answer with the fields the user asked for. See references/fields.md for what each field means.\n",
+      "files": {
+        "references/fields.md": "# Contact fields\n\n- `email`: the work address.\n- `officeLocation`: building and floor.\n"
+      },
+      "tools": ["contacts_search"]
+    }
+  }
+}

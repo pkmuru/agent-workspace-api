@@ -18,8 +18,6 @@ How the routes are written (as in projects.py):
   a tool published meanwhile.
 """
 
-import hashlib
-import json
 import logging
 import re
 from collections.abc import Sequence
@@ -45,6 +43,7 @@ from app.api.deps import (
     get_catalog_reader,
     require_catalog_admin,
 )
+from app.api.helpers import feed_version, invalid, not_found, problem
 from app.catalog_openapi import OpenApiError
 from app.core.config import settings
 from app.core.security import CurrentUser
@@ -98,21 +97,8 @@ ARGUMENT = re.compile(r"\$\{args\.([A-Za-z_][A-Za-z0-9_]*)\}")
 # ---- Helpers ---------------------------------------------------------------------------------
 
 
-def not_found(label: str) -> HTTPException:
-    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"{label} not found.")
-
-
 def conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
-
-
-def problem(field: str, message: str) -> dict[str, str]:
-    return {"field": field, "message": message}
-
-
-def invalid(problems: list[dict[str, str]]) -> HTTPException:
-    """422 with every problem: `{"detail": [{"field": ..., "message": ...}, ...]}`."""
-    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=problems)
 
 
 def entry(row: CatalogBackend | CatalogTool) -> CatalogEntry:
@@ -518,14 +504,5 @@ async def published_catalog(
         "backends": [spec.model_dump(mode="json") for spec in backends],
         "tools": [spec.model_dump(mode="json") for spec in tools],
     }
-    canonical = json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
-    version = hashlib.sha256(canonical).hexdigest()[:20]
-    etag = f'"{version}"'
-    if if_none_match is not None:
-        # A list of ETags, maybe weak (W/"..."); "*" matches any.
-        sent = {tag.strip().removeprefix("W/") for tag in if_none_match.split(",")}
-        if etag in sent or "*" in sent:
-            # FastAPI answers an HTTPException with status 304 without a body.
-            raise HTTPException(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
-    response.headers["ETag"] = etag
+    version = feed_version(content, response, if_none_match)  # 304 when the caller has it already
     return PublishedCatalog(version=version, backends=backends, tools=tools)

@@ -102,6 +102,20 @@ Everything under `/api` needs `Authorization: Bearer <Entra access token>`. Erro
 | `POST /api/catalog/openapi/operations` `{spec}` | **Admin.** The endpoints of an OpenAPI 3 spec (JSON or YAML text, at most 5 MB): `{title, version, server, security, suggestedBackend, operations: [{id, method, path, operationId, summary, tags, deprecated, toolName, unsupported}]}`. Nothing is stored. A spec it cannot read: 422 with the reason |
 | `POST /api/catalog/openapi/tool` `{spec, operation, backend}` | **Admin.** One endpoint (`operation`: its `id`, `GET /orders/{id}`) as `{tool: ToolSpec, warnings}`, naming `backend`, which need not exist yet. Nothing is stored; the web app saves it with `PUT /api/catalog/tools/{name}`. Unknown or unsupported endpoint: 422 |
 | `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools}`: what is published and enabled (a tool only with its backend). `ETag`; 304 to a matching `If-None-Match` |
+| `GET /api/skills` | `{items: [{name, description, tools, state, publishedRevision, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt}]}`, by name; without instructions and files. `description` and `tools` are the draft's |
+| `GET /api/skills/{name}` | One skill: the list's fields plus `draft` and `published` (both `SkillSpec`; `published` is `null` when not published). 404 |
+| `PUT /api/skills/{name}` `SkillSpec` | **Admin.** Creates the skill or replaces its draft. The path and the spec must name the same; only shape and sizes are checked (422) |
+| `DELETE /api/skills/{name}` | **Admin.** 204; the revisions stay |
+| `POST /api/skills/{name}/publish` | **Admin.** Checks the draft; with no problems it becomes the next revision, which agents get. Otherwise 422: `{detail: [{field, message}]}` |
+| `POST /api/skills/{name}/unpublish` | **Admin.** Agents stop getting it; the draft and the revisions stay |
+| `GET /api/skills/{name}/revisions` | `{items: [{version, publishedBy, publishedByName, publishedAt}]}`, newest first (no bundles) |
+| `POST /api/skills/{name}/revisions/{version}/restore` | **Admin.** That revision becomes the draft (also of a deleted skill) |
+| `GET /api/skills/deleted` | `{items: [{name, description, lastRevision, publishedByName, publishedAt}]}`: deleted skills that were published once, to restore |
+| `GET /api/skills/agents` | `{items: [{agentId, skills, updatedBy, updatedByName, updatedAt}]}`: every agent's default skills |
+| `PUT /api/skills/agents/{agent_id}` `{skills}` | **Admin.** Sets the agent's default skills, in order. A name that is not a skill: 422 |
+| `DELETE /api/skills/agents/{agent_id}` | **Admin.** 204: the agent has no defaults |
+| `GET /api/skills/published?agentId=` | Any valid token for this API, also an **agent's** app-only token. `{version, items: [{name, description, revision}], defaultSkills}`. `ETag`; 304 to a matching `If-None-Match` |
+| `GET /api/skills/{name}/revisions/{version}` | Any valid token for this API. `{name, version, bundle: SkillSpec, publishedBy, publishedByName, publishedAt}`: one revision, as the agent loads it. 404 |
 | `GET /healthz` | The process is up (liveness probe, no sign-in) |
 | `GET /readyz` | The database answers, else 503 (readiness probe, no sign-in) |
 | `GET /docs`, `GET /openapi.json` | API docs (Scalar) and the OpenAPI description they show (no sign-in) |
@@ -117,23 +131,26 @@ app/core/config.py       settings (YAML files) and credentials (environment), re
 app/core/db.py           the database engine, and one session per request
 app/core/security.py     reads and checks Entra access tokens
 app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep, CatalogAdminDep, get_catalog_reader
-app/api/routes/          health.py, people.py, projects.py, catalog.py
+app/api/helpers.py       error answers (404, 422 with problems) and the version and ETag of a polled feed
+app/api/routes/          health.py, people.py, projects.py, catalog.py, skills.py
 app/models.py            the tables' columns (SQLAlchemy)
-app/schemas.py           request and response bodies (Pydantic, camelCase JSON), and the catalog specs
+app/schemas.py           request and response bodies (Pydantic, camelCase JSON), the catalog specs, SkillSpec
 app/catalog_openapi.py   import from OpenAPI: one endpoint of a spec as a catalog tool
 app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
 sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
 config.yaml, config.<env>.yaml   settings, no passwords
 scripts/build_zip.py     builds the zip for Azure App Service; startup.sh starts it there
-tests/                   tests/data/catalog.example.json: the catalog contract, shared with the MCP server
+tests/                   tests/data/catalog.example.json: the catalog contract, shared with the MCP server;
+                         tests/data/skills.example.json: the skills contract, for the agent's tests
 ```
 
 - **Sign-in.** A token must be signed by the tenant, not expired, issued for this API
   (`entra.api_audience`), carry the user's object id (`oid`) and this API's scope
-  (`entra.required_scope`), so a service's app-only token is refused. The one exception is
+  (`entra.required_scope`), so a service's app-only token is refused. The exceptions are
   `GET /api/catalog/published`, which the MCP server calls with its app-only token (see
-  [The tool catalog](#the-tool-catalog)). A token for the Agent Server is
+  [The tool catalog](#the-tool-catalog)), and the two skills routes the agents call (see
+  [Skills](#skills)). A token for the Agent Server is
   refused, so this API needs its own app registration (or its own scope) and the web app asks for
   a token per service. There is no switch to turn the check off; tests replace the dependency.
 - **Whose data.** Every project row has an `owner`, the caller's `oid`, and every statement
@@ -198,10 +215,39 @@ same document, so the two sides cannot drift apart unnoticed.
 - Backend: `base_url`, `auth` (`obo`, `app`, `passthrough`, `api_key`, `none`), `scopes`,
   `api_key_ref` (the **name** of a secret the MCP server holds; no secret is ever stored here),
   `headers`, timeouts, `endpoints` (for the MCP server's Python tools), `probe_path`, `enabled`.
-- Tool: `name`, `group`, `description`, `annotations`, `enabled`, `input_schema` (JSON Schema),
-  `backend`, `method`, `path` (with `{argument}`s), `mode` (`rest`, `sse`) and `sse`,
-  `query`/`body`/`headers` templates (`"${args.x}"` is the argument x), `select` (JMESPath),
-  `errors` (`{status, contains, message}`).
+- Tool: `name`, `group`, `description`, `not_for` (see below), `annotations`, `enabled`,
+  `input_schema` (JSON Schema), `backend`, `method`, `path` (with `{argument}`s), `mode`
+  (`rest`, `sse`) and `sse`, `query`/`body`/`headers` templates (`"${args.x}"` is the argument
+  x), `select` (JMESPath), `errors` (`{status, contains, message}`).
+
+**Not for.** `not_for` says when the agent must **not** use the tool: free text, one case per
+line, at most 1,000 characters. A model picks tools by their name, description and argument
+schema only; MCP has no field for "when not to use" (annotations are hints for the client
+application, not for the model). So the MCP server adds it to the description that
+`tools/list` gives the agent:
+
+```
+Get one order by its id: status, amount and the customer.
+
+Do not use this tool for:
+Listing or searching orders: ask the assistant instead.
+Changing or cancelling an order.
+```
+
+The rule: when `not_for` is empty, the description is unchanged. Otherwise the MCP server adds
+a blank line, `Do not use this tool for:` and `not_for` as written. The web app's "What the
+agent sees" uses the same rule.
+
+What works for the model:
+- Describe what the user wants ("Looking up clients"), not how the tool works.
+- Name the tool to use instead whenever there is one: a model follows a redirect much better
+  than a bare "don't".
+- List only the mix-ups that really happen.
+
+An empty `not_for` is left out of the stored spec and of `GET /published`. The MCP server
+refuses fields it does not know and skips that record, so deploy the MCP server that knows
+`not_for` first. If the API goes first anyway, every tool without a "Not for" is served as
+before.
 
 **Draft, then publish.** `PUT` saves a draft and checks single fields only, so a half-finished
 tool can be saved. Publishing checks the rest and answers 422 with every problem at once:
@@ -282,6 +328,86 @@ configured here, not on the web app's registration:
 Then check a token: sign in through the web app, copy its token for this API and decode it
 (for example on https://jwt.ms); the claim must be there. A user who signed in before the
 change gets it with their next token.
+
+## Skills
+
+A **skill** is a set of instructions an agent loads when it needs them: a `name`, a
+`description` of when to use it, `instructions` (the body of a `SKILL.md` file, in markdown) and
+optional supporting text `files` (`{"references/api.md": "..."}`). The agent always sees the
+names and descriptions of the published skills, and loads a skill's instructions and files only
+when it decides to use it. Admins write and publish skills here, so changing a skill needs no
+release of the agent. The code is `app/api/routes/skills.py`; its first lines describe the
+same.
+
+| Table | Holds |
+|---|---|
+| `skills` | One row per skill: `name`, `draft` (a `SkillSpec`), `published_revision` (NULL: not published; a foreign key makes sure that revision exists), and who changed and published it, when |
+| `skill_revisions` | Every published skill: `name`, `version` (1, 2, ...), `bundle` (the `SkillSpec` as published), `description` (a copy of the bundle's, so the agents' feed need not load bundles), who published it, when. Never changed, and kept when the skill is deleted |
+| `agent_skill_defaults` | Per agent id: the skill names, in order, that the agent uses when the user picks none |
+
+**The spec** is `SkillSpec` in `app/schemas.py` (snake_case JSON, like the catalog specs):
+
+- `name`: lowercase letters and digits with single hyphens (`client-insights`), at most 64
+  characters; not `published`, `agents` or `deleted`, which are paths of this API.
+- `description`: at most 1,024 characters. `instructions`: at most 100,000.
+- `files`: at most 20, each at most 100,000 characters. A path is relative, with `/` between its
+  parts, without `..`, and not `SKILL.md` (that is `instructions`).
+- `tools`: the tools the skill uses, at most 20, each once, as the agent sees them (see below).
+
+**Linked tools.** A skill lists the tools it uses by the names the agent sees: a catalog tool's
+`<group>_<name>` (`contacts_search`), or one of the MCP server's own tools. A name has letters,
+digits, `_` and `-` only, at most 64 characters, because model APIs accept nothing else.
+- The list is stored with the skill, so each revision keeps the tools it was published with.
+- It is **not** checked against the tool catalog, on save or on publish: this API cannot see
+  the MCP server's own tools. The web app instead hints at a name that is not a published
+  catalog tool.
+- `GET /api/skills` returns each skill's `tools`, so the web app can show which skills use a
+  tool, for example before someone unpublishes it.
+- The agent gets `tools` in the revision it loads. What it does with them (name them to the
+  model with the skill, or offer some tools only while a skill that links them is loaded) is
+  the agent's choice.
+
+**The life of a skill.**
+
+1. **Draft.** `PUT` saves it and checks only its shape and sizes, so a half-written skill can be
+   saved. When two admins edit the same draft at once, the last save wins.
+2. **Publish.** Checks that the draft has a description and instructions (422 with every
+   problem otherwise) and stores it as the skill's next revision. `published_revision` then
+   points at it. Two admins publishing the same skill at once get one revision each, one after
+   the other.
+3. **Serve.** Agents get the published revision; a new draft changes nothing until it is
+   published.
+4. **Unpublish, delete, restore.** Unpublishing stops serving the skill and keeps its draft.
+   Deleting removes the skill and keeps its revisions. Restoring a revision makes it the draft
+   again, also of a deleted skill (`GET /api/skills/deleted` lists them); publish it to serve
+   it. Numbering continues after a delete, so revision 3 of a skill always means the same text.
+
+**How an agent loads skills.**
+
+1. It polls `GET /api/skills/published?agentId=<its id>` with the `ETag` of its last answer as
+   `If-None-Match`, and gets 304 while nothing changed. The answer lists every published skill
+   (`name`, `description`, `revision`) and the agent's `defaultSkills`. If a call fails, it keeps
+   the last answer it had.
+2. A conversation pins the revision of each skill it uses (`{"contacts": 2}`), so publishing a
+   new revision does not change a conversation that is running; new conversations get the new
+   one.
+3. For each pinned skill it fetches `GET /api/skills/{name}/revisions/{revision}` once and keeps
+   it: a revision never changes. That route answers for unpublished and deleted skills too, so
+   a pin never breaks.
+
+`defaultSkills` only ever names skills in `items`: a default that was unpublished or deleted is
+left out when served (the stored list keeps it, and the web app can show it as missing). An
+agent id that has no row gets no defaults. Every published skill is available to every agent;
+only the defaults are per agent.
+
+**Who may do what** is the same as for [the tool catalog](#the-tool-catalog): every signed-in
+user may read, a user whose GPN is in `catalog.admin_users` may change skills and agents'
+defaults, and the two routes the agents call accept any valid token for this API, also an
+app-only one. So **any app in the tenant that can get a token for this API can read the
+published skills**: never put a secret in a skill.
+
+`tests/data/skills.example.json` shows the two answers an agent reads (the feed and one
+revision). The tests check it against the response models; the agent's tests can read it too.
 
 ## Calling another API for the user (on-behalf-of)
 
@@ -384,7 +510,10 @@ In a SQL tool (pgAdmin, DBeaver, Azure Data Studio), run `CREATE SCHEMA IF NOT E
 SET search_path = staat;` first, then `sql/schema.sql` in the same session.
 If the app connects as a different user from the one that made the tables, that user needs
 `GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on its tables (`projects`,
-`project_threads`, `catalog_backends`, `catalog_tools`, `catalog_revisions`).
+`project_threads`, `catalog_backends`, `catalog_tools`, `catalog_revisions`, `skills`,
+`agent_skill_defaults`), and only `SELECT, INSERT` on `skill_revisions`: a published skill
+revision must never change, because conversations pin it. (Connecting as the tables' owner
+skips these limits, so prefer a separate app user.)
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
 `app/models.py`. The tests create their tables from `sql/schema.sql`, so a broken file fails

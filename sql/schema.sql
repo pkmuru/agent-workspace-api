@@ -90,3 +90,58 @@ CREATE TABLE IF NOT EXISTS catalog_revisions (
     CONSTRAINT ck_catalog_revisions_kind CHECK (kind IN ('backend', 'tool')),
     CONSTRAINT ck_catalog_revisions_version CHECK (version >= 1)
 );
+
+-- Skills: instructions an agent loads on demand (app/api/routes/skills.py).
+--
+-- Every published skill, numbered 1, 2, ... per name. A revision never changes: a conversation
+-- pins the revision of each skill it uses, and the agent fetches that revision by its number.
+-- So the app only ever reads and inserts rows here (see "Database tables" in README.md for the
+-- grants). No foreign key to skills: the revisions stay when a skill is deleted, so pinned
+-- conversations keep working, a restore can bring the skill back, and a new skill of the same
+-- name continues the numbering. `description` is a copy of the bundle's, so the feed that
+-- agents poll reads it without loading the whole bundle.
+CREATE TABLE IF NOT EXISTS skill_revisions (
+    name               varchar(64)   NOT NULL,
+    version            integer       NOT NULL,
+    bundle             jsonb         NOT NULL,
+    description        varchar(1024) NOT NULL,
+    published_by       varchar(100)  NOT NULL,
+    published_by_name  varchar(256)  NOT NULL,
+    published_at       timestamptz   NOT NULL DEFAULT now(),
+    CONSTRAINT pk_skill_revisions PRIMARY KEY (name, version),
+    CONSTRAINT ck_skill_revisions_version CHECK (version >= 1)
+);
+
+-- One row per skill. `draft` is what the admins edit: the whole SkillSpec (app/schemas.py) as
+-- JSON, so a new spec field needs no table change. `published_revision` is the version, in
+-- skill_revisions, that agents get (NULL: not published); the foreign key makes sure that
+-- revision exists. The `_by` and `_name` columns are as in the catalog tables above.
+CREATE TABLE IF NOT EXISTS skills (
+    name                varchar(64)  NOT NULL,
+    draft               jsonb        NOT NULL,
+    published_revision  integer,
+    updated_by          varchar(100) NOT NULL,
+    updated_by_name     varchar(256) NOT NULL,
+    updated_at          timestamptz  NOT NULL DEFAULT now(),
+    published_by        varchar(100),
+    published_by_name   varchar(256),
+    published_at        timestamptz,
+    CONSTRAINT pk_skills PRIMARY KEY (name),
+    CONSTRAINT ck_skills_name CHECK (name ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
+    CONSTRAINT ck_skills_published_revision CHECK (published_revision IS NULL OR published_revision >= 1),
+    CONSTRAINT fk_skills_published_revision_skill_revisions
+        FOREIGN KEY (name, published_revision) REFERENCES skill_revisions (name, version)
+);
+
+-- The skills an agent uses when the user picks none: `defaultSkills` of GET /api/skills/published.
+-- `agent_id` is the id the agent sends as ?agentId=. `skills` is a JSON array of skill names, in
+-- order. A name that is not published (anymore) is left out when served, so no foreign key.
+CREATE TABLE IF NOT EXISTS agent_skill_defaults (
+    agent_id         varchar(128) NOT NULL,
+    skills           jsonb        NOT NULL,
+    updated_by       varchar(100) NOT NULL,
+    updated_by_name  varchar(256) NOT NULL,
+    updated_at       timestamptz  NOT NULL DEFAULT now(),
+    CONSTRAINT pk_agent_skill_defaults PRIMARY KEY (agent_id),
+    CONSTRAINT ck_agent_skill_defaults_skills CHECK (jsonb_typeof(skills) = 'array')
+);

@@ -1,7 +1,7 @@
 """Request and response bodies. JSON uses camelCase; the web app mirrors these in src/schemas.
 
-The exception are the catalog specs (BackendSpec, ToolSpec, at the end): they are the contract
-with the MCP server and keep its snake_case names.
+The exception are the specs: the catalog's BackendSpec and ToolSpec (the contract with the MCP
+server) and SkillSpec (the contract with the agents). They keep snake_case names.
 """
 
 import re
@@ -157,6 +157,14 @@ def unset(value: object) -> bool:
     return value is None
 
 
+def empty(value: str) -> bool:
+    return value == ""
+
+
+# The "Not for" section of a tool, in characters.
+NOT_FOR_MAX = 1000
+
+
 class ToolAnnotations(Spec):
     """The MCP tool annotations, with their MCP names; any other key is an error. Hints that are
     not set are left out of the JSON."""
@@ -180,6 +188,16 @@ class ToolSpec(Spec):
     name: CatalogName
     group: CatalogName
     description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    # MCP has no field for this: the MCP server adds it to the description the agent reads, under
+    # "Do not use this tool for:". Left out of the JSON when empty, so an MCP server that does
+    # not know the field yet still loads every tool without one.
+    not_for: Annotated[str, StringConstraints(strip_whitespace=True, max_length=NOT_FOR_MAX)] = Field(
+        default="",
+        exclude_if=empty,
+        description="When the agent must not use this tool, one case per line, with the tool to use "
+        'instead: "Looking up clients: use insights_get instead." The agent reads it under the '
+        'description, after "Do not use this tool for:".',
+    )
     annotations: ToolAnnotations = ToolAnnotations()
     enabled: bool = True
     input_schema: dict[str, JsonValue] = Field(
@@ -316,3 +334,197 @@ class PublishedCatalog(BaseModel):
     version: str = Field(description="Changes whenever the content changes; also the ETag.")
     backends: list[BackendSpec]
     tools: list[ToolSpec]
+
+
+# ---- Skills ---------------------------------------------------------------------------------
+#
+# SkillSpec is the contract with the agents: GET /api/skills/{name}/revisions/{version} sends one
+# as `bundle`. Like the catalog specs its JSON names are snake_case. tests/data/skills.example.json
+# shows the two answers the agent reads; the agent's tests can read the same file.
+#
+# SkillSpec checks shape and sizes only, so a half-written skill can be saved as a draft. What
+# publishing needs beyond that is checked in app/api/routes/skills.py.
+
+# Lowercase letters and digits, with single hyphens between them: "client-insights".
+SKILL_NAME_PATTERN = r"^[a-z0-9]+(-[a-z0-9]+)*$"
+# Paths under /api/skills that are not skills, so no skill may be called that.
+RESERVED_SKILL_NAMES = ("published", "agents", "deleted")
+SKILL_DESCRIPTION_MAX = 1024  # characters
+SKILL_TEXT_MAX = 100_000  # characters, of the instructions and of each file
+SKILL_FILES_MAX = 20
+SKILL_TOOLS_MAX = 20
+AGENT_DEFAULTS_MAX = 50  # skill names per agent
+
+
+def not_reserved(name: str) -> str:
+    if name in RESERVED_SKILL_NAMES:
+        raise ValueError(f"{name!r} cannot be a skill's name: it is a path of this API")
+    return name
+
+
+SkillName = Annotated[
+    str, StringConstraints(pattern=SKILL_NAME_PATTERN, max_length=64), AfterValidator(not_reserved)
+]
+
+
+def relative_file_path(path: str) -> str:
+    """A supporting file's path, such as "references/api.md": relative, with "/" between its
+    parts, and no empty, "." or ".." part, so it cannot point outside the skill's folder."""
+    if path == "SKILL.md":
+        raise ValueError("SKILL.md is the skill itself: put its text in instructions")
+    if path.startswith("/") or "\\" in path:
+        raise ValueError("must be a relative path with / between its parts")
+    for part in path.split("/"):
+        if part in ("", ".", ".."):
+            raise ValueError('must not have an empty, "." or ".." part')
+    return path
+
+
+SkillFilePath = Annotated[
+    str, StringConstraints(min_length=1, max_length=200), AfterValidator(relative_file_path)
+]
+SkillText = Annotated[str, StringConstraints(max_length=SKILL_TEXT_MAX)]
+
+# A tool as the agent sees it: a catalog tool's `<group>_<name>` ("contacts_search"), or one of
+# the MCP server's own tools. Letters, digits, "_" and "-": what model APIs accept as tool names.
+ToolName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$", max_length=TOOL_NAME_MAX)]
+
+
+def each_tool_once(tools: list[str]) -> list[str]:
+    seen = set()
+    for tool in tools:
+        if tool in seen:
+            raise ValueError(f"lists the tool {tool} twice")
+        seen.add(tool)
+    return tools
+
+
+class SkillSpec(Spec):
+    """One skill, as the agent loads it. A draft and a published revision both have this shape."""
+
+    name: SkillName = Field(description='Lowercase letters, digits and single hyphens: "client-insights".')
+    description: str = Field(
+        default="",
+        max_length=SKILL_DESCRIPTION_MAX,
+        description="When to use the skill. The agent always sees it, to decide when to load the "
+        "skill. Needed to publish.",
+    )
+    instructions: SkillText = Field(
+        default="", description="The SKILL.md body, in markdown. Needed to publish."
+    )
+    files: dict[SkillFilePath, SkillText] = Field(
+        default={},
+        max_length=SKILL_FILES_MAX,
+        description='Supporting text files, path -> text: {"references/api.md": "..."}.',
+    )
+    tools: Annotated[list[ToolName], AfterValidator(each_tool_once)] = Field(
+        default=[],
+        max_length=SKILL_TOOLS_MAX,
+        description='The tools the skill uses, as the agent sees them: ["contacts_search"]. Not '
+        "checked against the tool catalog: a tool may also be one of the MCP server's own.",
+    )
+
+
+SkillState = Literal["draft", "published", "changed"]
+
+
+class SkillSummary(ApiModel):
+    """A skill in the list: without its instructions and files."""
+
+    name: str
+    description: str = Field(description="The draft's description.")
+    tools: list[str] = Field(description="The draft's tools: which skills use a tool.")
+    state: SkillState = Field(
+        description="draft: not published; published: the draft is published; changed: the draft differs."
+    )
+    published_revision: int | None = Field(description="The revision agents get; null when not published.")
+    updated_by: str = Field(description="Entra object id of the admin who saved the draft.")
+    updated_by_name: str = Field(description="Their display name then; empty when the token had none.")
+    updated_at: datetime
+    published_by: str | None = Field(description="Entra object id of the admin who published it.")
+    published_by_name: str | None = Field(description="Their display name then.")
+    published_at: datetime | None
+
+
+class SkillSummaryList(ApiModel):
+    items: list[SkillSummary] = Field(description="By name.")
+
+
+class SkillEntry(SkillSummary):
+    """A skill as the admins see it: the summary, the draft and what agents get."""
+
+    draft: dict[str, Any] = Field(description="A SkillSpec.")
+    published: dict[str, Any] | None = Field(
+        description="The SkillSpec of the published revision; null when not published."
+    )
+
+
+class SkillRevisionInfo(ApiModel):
+    """A revision in the history: who published it, and when."""
+
+    version: int
+    published_by: str = Field(description="Entra object id of the admin who published it.")
+    published_by_name: str = Field(description="Their display name then; empty when the token had none.")
+    published_at: datetime
+
+
+class SkillRevisionList(ApiModel):
+    items: list[SkillRevisionInfo] = Field(description="Newest first.")
+
+
+class DeletedSkill(ApiModel):
+    """A deleted skill that was published once: restoring one of its revisions brings it back."""
+
+    name: str
+    description: str = Field(description="Of its newest revision.")
+    last_revision: int = Field(description="Its newest revision.")
+    published_by_name: str = Field(description="Who published the newest revision.")
+    published_at: datetime = Field(description="When the newest revision was published.")
+
+
+class DeletedSkillList(ApiModel):
+    items: list[DeletedSkill] = Field(description="By name.")
+
+
+class SkillRevisionOut(SkillRevisionInfo):
+    """One published revision, as the agent loads it. It never changes."""
+
+    name: str
+    bundle: SkillSpec
+
+
+class AgentSkillDefaultsIn(ApiModel):
+    skills: list[SkillName] = Field(
+        max_length=AGENT_DEFAULTS_MAX,
+        description="Skill names, in order. Each must be a skill; a name given twice is kept once.",
+    )
+
+
+class AgentSkillDefaultsOut(ApiModel):
+    agent_id: str = Field(description="The id the agent sends as ?agentId= to GET /api/skills/published.")
+    skills: list[str] = Field(description="Skill names, in order. Only the published ones are served.")
+    updated_by: str
+    updated_by_name: str
+    updated_at: datetime
+
+
+class AgentSkillDefaultsList(ApiModel):
+    items: list[AgentSkillDefaultsOut] = Field(description="By agent id.")
+
+
+class PublishedSkill(ApiModel):
+    name: str
+    description: str
+    revision: int = Field(
+        description="The published revision: fetch it from /api/skills/{name}/revisions/{revision}."
+    )
+
+
+class PublishedSkills(ApiModel):
+    """What the agent polls: every published skill, and the agent's default skills."""
+
+    version: str = Field(description="Changes whenever the content changes; also the ETag.")
+    items: list[PublishedSkill] = Field(description="By name.")
+    default_skills: list[str] = Field(
+        description="The agent's default skills, in order; only published ones. Empty without agentId."
+    )

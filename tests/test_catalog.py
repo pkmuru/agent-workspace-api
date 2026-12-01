@@ -7,19 +7,12 @@ accepts app-only tokens; so do the tests that read the GPN from a real token.
 
 import json
 import logging
-import time
-from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
-import jwt
-import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 
-from app.core import security
 from app.core.config import settings
 from app.schemas import PublishedCatalog
 
@@ -180,6 +173,26 @@ def test_annotations_are_the_mcp_hints_and_unset_ones_are_left_out(api):
         "annotations"
     ] == {"readOnlyHint": True}
     assert save(api, "tools", "orders_get", TOOL)["draft"]["annotations"] == {}
+
+
+def test_not_for_is_trimmed_limited_and_left_out_when_empty(api, sign):
+    not_for = "Listing orders: ask the assistant instead.\nCancelling an order."
+    assert (
+        save(api, "tools", "orders_get", TOOL | {"not_for": f"  {not_for}\n"})["draft"]["not_for"] == not_for
+    )
+    assert put(api, "tools", "orders_get", TOOL | {"not_for": "x" * 1001}).status_code == 422
+    assert save(api, "tools", "orders_get", TOOL | {"not_for": "x" * 1000})["state"] == "draft"
+    # Empty is left out, so an MCP server that does not know the field still loads the tool.
+    assert "not_for" not in save(api, "tools", "orders_get", TOOL | {"not_for": " \n "})["draft"]
+    assert "not_for" not in save(api, "tools", "orders_get", TOOL)["draft"]
+
+    orders_backend_and_tool(api)
+    feed = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert "not_for" not in feed["tools"][0]
+    save(api, "tools", "orders_get", TOOL | {"not_for": not_for})
+    published_ok(api, "tools", "orders_get")
+    feed = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert feed["tools"][0]["not_for"] == not_for
 
 
 # ---- Publish ---------------------------------------------------------------------------------
@@ -389,30 +402,7 @@ def test_access_says_whether_the_user_may_edit(api):
 
 
 # ---- Real tokens: GET /published, and the GPN claim ------------------------------------------
-
-TENANT = settings.entra.tenant_id
-
-
-@pytest.fixture
-def sign(monkeypatch) -> Callable[..., str]:
-    """Makes Entra-like access tokens that this API accepts; pass `claim=None` to leave one out.
-    The default is the MCP server's app-only token: no `scp`."""
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    fake_client = SimpleNamespace(
-        get_signing_key_from_jwt=lambda token: SimpleNamespace(key=key.public_key())
-    )
-    monkeypatch.setattr(security, "jwks_client", fake_client)
-
-    def make(**claims: Any) -> str:
-        payload = {
-            "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
-            "aud": settings.entra.api_audience[0],
-            "exp": int(time.time()) + 300,
-            "oid": "00000000-0000-0000-0000-0000000000cc",  # the MCP server's service principal
-        } | claims
-        return jwt.encode({k: v for k, v in payload.items() if v is not None}, key, algorithm="RS256")
-
-    return make
+# `sign` (conftest.py) makes the tokens.
 
 
 def bearer(token: str) -> dict[str, str]:
