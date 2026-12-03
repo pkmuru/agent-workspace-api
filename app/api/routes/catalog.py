@@ -18,6 +18,7 @@ How the routes are written (as in projects.py):
   a tool published meanwhile.
 """
 
+import json
 import logging
 import re
 from collections.abc import Sequence
@@ -26,7 +27,8 @@ from urllib.parse import urlparse
 
 import jmespath
 import jmespath.exceptions
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Response, status
+import yaml
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response, status
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import validator_for
 from pydantic import ValidationError
@@ -34,7 +36,7 @@ from sqlalchemy import Row, Select, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert  # PostgreSQL's INSERT: it also knows ON CONFLICT
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import catalog_openapi
+from app import catalog_openapi, register
 from app.api.deps import (
     CatalogAdminDep,
     CurrentUserDep,
@@ -44,24 +46,32 @@ from app.api.deps import (
     require_catalog_admin,
 )
 from app.api.helpers import feed_version, invalid, not_found, problem
+from app.api.routes.skills import published_bundles
 from app.catalog_openapi import OpenApiError
 from app.core.config import settings
 from app.core.security import CurrentUser
-from app.models import CatalogBackend, CatalogRevision, CatalogTool
+from app.models import AgentPrompt, CatalogBackend, CatalogRevision, CatalogTool
 from app.schemas import (
+    ACTION_TYPES,
     AGENT_DESCRIPTION_MAX,
+    DESCRIPTION_SECTIONS,
     PATH_PLACEHOLDER,
     BackendSpec,
     CatalogAccess,
     CatalogEntry,
     CatalogEntryList,
+    CatalogOptions,
     CatalogRevisionList,
     CatalogRevisionOut,
+    Classification,
     OpenApiOperationList,
     OpenApiSpecIn,
     OpenApiTool,
     OpenApiToolIn,
+    Problem,
     PublishedCatalog,
+    ToolCheck,
+    ToolNames,
     ToolSpec,
 )
 
@@ -73,6 +83,9 @@ router = APIRouter(prefix="/catalog", tags=["catalog"])
 published_router = APIRouter(prefix="/catalog", tags=["catalog"])
 
 Table = type[CatalogBackend | CatalogTool]
+# The tables with a draft and a published spec: entry() and save_draft() work on any of them
+# (the agents' prompt templates are stored the same way, see prompts.py).
+Record = CatalogBackend | CatalogTool | AgentPrompt
 
 
 class Kind(NamedTuple):
@@ -102,7 +115,16 @@ def conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
-def entry(row: CatalogBackend | CatalogTool) -> CatalogEntry:
+def agent_description(spec: dict[str, Any]) -> str | None:
+    """A stored tool spec's description as the agent reads it; None when the spec no longer fits
+    the model (stored before the model changed)."""
+    try:
+        return ToolSpec.model_validate(spec).served().description
+    except ValidationError:
+        return None
+
+
+def entry(row: Record) -> CatalogEntry:
     if row.published is None:
         state = "draft"
     elif row.published == row.draft:
@@ -110,6 +132,9 @@ def entry(row: CatalogBackend | CatalogTool) -> CatalogEntry:
     else:
         state = "changed"
     return CatalogEntry(
+        agent_description=agent_description(row.published or row.draft)
+        if isinstance(row, CatalogTool)
+        else None,
         name=row.name,
         draft=row.draft,
         published=row.published,
@@ -129,9 +154,10 @@ async def list_entries(session: AsyncSession, table: Table) -> CatalogEntryList:
 
 
 async def save_draft(
-    session: AsyncSession, table: Table, name: str, draft: dict[str, Any], admin: CurrentUser
+    session: AsyncSession, table: type[Record], name: str, draft: dict[str, Any], admin: CurrentUser
 ) -> CatalogEntry:
-    """Creates the backend or tool, or replaces its draft. The published spec stays as it is."""
+    """Creates the record (a backend, a tool, a prompt template), or replaces its draft. The
+    published spec stays as it is."""
     save = (
         insert(table)
         .values(
@@ -236,24 +262,52 @@ def tool_problems(spec: ToolSpec) -> list[dict[str, str]]:
         problems.append(problem("sse", "Only allowed with mode sse."))
 
     # The model API refuses a longer tool description, and with it the agent's whole request.
-    length = len(spec.agent_description)
+    # What counts is the text the agent gets: the description with its sections.
+    length = len(spec.served().description)
     if length > AGENT_DESCRIPTION_MAX:
-        field = "not_for" if spec.not_for else "description"
-        what = 'The description with its "Not for" section' if spec.not_for else "The description"
+        filled = [field for field, _ in DESCRIPTION_SECTIONS if getattr(spec, field)]
+        what = "The description with its sections" if filled else "The description"
         message = (
             f"{what} is {length:,} characters; the agents' model accepts at most "
             f"{AGENT_DESCRIPTION_MAX:,} for a tool. Shorten it."
         )
-        problems.append(problem(field, message))
+        problems.append(problem(filled[-1] if filled else "description", message))
+    return problems + classification_problems(spec)
+
+
+def classification_problems(spec: ToolSpec) -> list[dict[str, str]]:
+    """The tool says what it does, the MCP hints do not say otherwise, and its sensitivity is
+    one of the configured labels."""
+    problems = []
+    hints = spec.annotations
+    if spec.action_type is None:
+        problems.append(problem("action_type", "Say what the tool does: READ, PREPARE or ACT."))
+    elif spec.action_type == "READ":
+        if hints.read_only_hint is False:
+            problems.append(problem("annotations", "The action type is READ, but the read-only hint is off."))
+        if hints.destructive_hint:
+            message = "The action type is READ, but the destructive hint is on."
+            problems.append(problem("annotations", message))
+    elif hints.read_only_hint:
+        message = f"The action type is {spec.action_type}, but the read-only hint is on."
+        problems.append(problem("annotations", message))
+
+    levels = settings.catalog.sensitivity_levels
+    if spec.sensitivity and spec.sensitivity not in levels:
+        allowed = ", ".join(levels) if levels else "none is configured"
+        message = f"{spec.sensitivity} is not one of catalog.sensitivity_levels ({allowed})."
+        problems.append(problem("sensitivity", message))
     return problems
 
 
-async def tool_backend_problems(session: AsyncSession, spec: ToolSpec) -> list[dict[str, str]]:
-    """The tool's backend exists and is published. Its row stays locked (FOR SHARE) until the
-    publish commits, so nobody unpublishes or deletes it meanwhile."""
-    backend = await session.execute(
-        select(CatalogBackend.published).where(CatalogBackend.name == spec.backend).with_for_update(read=True)
-    )
+async def tool_backend_problems(
+    session: AsyncSession, spec: ToolSpec, *, lock: bool = True
+) -> list[dict[str, str]]:
+    """The tool's backend exists and is published. On publish its row stays locked (FOR SHARE)
+    until the publish commits, so nobody unpublishes or deletes it meanwhile; a check that
+    stores nothing (lock=False) only looks."""
+    query = select(CatalogBackend.published).where(CatalogBackend.name == spec.backend)
+    backend = await session.execute(query.with_for_update(read=True) if lock else query)
     row = backend.one_or_none()
     if row is None:
         return [problem("backend", f"The backend {spec.backend} does not exist.")]
@@ -303,6 +357,70 @@ async def list_backends(session: SessionDep) -> CatalogEntryList:
 @router.get("/tools")
 async def list_tools(session: SessionDep) -> CatalogEntryList:
     return await list_entries(session, CatalogTool)
+
+
+@router.get("/options")
+async def catalog_options() -> CatalogOptions:
+    """The choices of a tool's classification fields, and the limit on what the agent reads."""
+    return CatalogOptions(
+        action_types=list(ACTION_TYPES),
+        sensitivity_levels=settings.catalog.sensitivity_levels,
+        description_limit=AGENT_DESCRIPTION_MAX,
+    )
+
+
+@router.post("/tools/check")
+async def check_tool(spec: ToolSpec, session: SessionDep) -> ToolCheck:
+    """A tool draft as the MCP server would get it, and everything publishing would refuse.
+    Nothing is stored. The web app shows `served` as "what the agent sees" and sends it to the
+    MCP server's test route, so no rule of this API is written a second time there."""
+    served = spec.served()
+    problems = tool_problems(spec) + await tool_backend_problems(session, spec, lock=False)
+    return ToolCheck(
+        served=served,
+        description_length=len(served.description),
+        description_limit=AGENT_DESCRIPTION_MAX,
+        problems=[Problem(**found) for found in problems],
+    )
+
+
+async def stored_tools(session: AsyncSession, names: Sequence[str]) -> dict[str, ToolSpec]:
+    """The named tools as specs: what is published, else the draft. A tool that is not in the
+    catalog, or whose stored spec no longer fits the model, is left out."""
+    rows = await session.execute(
+        select(CatalogTool.name, func.coalesce(CatalogTool.published, CatalogTool.draft)).where(
+            CatalogTool.name.in_(names)
+        )
+    )
+    tools = {}
+    for name, spec in rows:
+        try:
+            tools[name] = ToolSpec.model_validate(spec)
+        except ValidationError:
+            continue
+    return tools
+
+
+@router.post("/classification")
+async def classify_tools(body: ToolNames, session: SessionDep) -> Classification:
+    """How a set of tools is classified together, for a skill that links them: the highest
+    action type and the highest sensitivity among them."""
+    tools = await stored_tools(session, body.tools)
+    return register.classify(body.tools, tools, settings.catalog.sensitivity_levels)
+
+
+@router.get("/register")
+async def catalog_register(
+    session: SessionDep, output: Annotated[Literal["yaml", "json"], Query(alias="format")] = "yaml"
+) -> Response:
+    """Every tool and skill the agents get, in the shape of the governance template
+    (app/register.py), as YAML or JSON. Made from what is published: nobody writes it."""
+    _, tools = await offered(session)
+    document = register.build(tools, await published_bundles(session), settings.catalog.sensitivity_levels)
+    if output == "json":
+        return Response(json.dumps(document, indent=2, ensure_ascii=False), media_type="application/json")
+    text = yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100)
+    return Response(text, media_type="application/yaml")
 
 
 @router.get("/{kind}/{name}")
@@ -483,17 +601,9 @@ def openapi_tool(body: OpenApiToolIn) -> OpenApiTool:
     return result
 
 
-@published_router.get("/published", dependencies=[Depends(get_catalog_reader)])
-async def published_catalog(
-    session: SessionDep, response: Response, if_none_match: Annotated[str | None, Header()] = None
-) -> PublishedCatalog:
-    """What the MCP server serves: every published and enabled backend, and every published and
-    enabled tool whose backend is among them.
-
-    `version` is a hash of the content, so it changes with every publish or unpublish that
-    changes what the MCP server gets, and stays when nothing did. It is also the ETag: with
-    `If-None-Match: <the ETag>` the answer is 304 without a body.
-    """
+async def offered(session: AsyncSession) -> tuple[list[BackendSpec], list[ToolSpec]]:
+    """What the agents are offered: every published and enabled backend, and every published
+    and enabled tool whose backend is among them, both by name."""
     backend_rows = await session.execute(
         select(CatalogBackend.name, CatalogBackend.published)
         .where(CatalogBackend.published.is_not(None))
@@ -511,10 +621,26 @@ async def published_catalog(
     tools = [
         tool for tool in served_specs(ToolSpec, "tool", tool_rows.all()) if tool.backend in backend_names
     ]
+    return backends, tools
 
+
+@published_router.get("/published", dependencies=[Depends(get_catalog_reader)])
+async def published_catalog(
+    session: SessionDep, response: Response, if_none_match: Annotated[str | None, Header()] = None
+) -> PublishedCatalog:
+    """What the MCP server serves: every published and enabled backend, and every published and
+    enabled tool whose backend is among them. A tool comes as the MCP server runs it
+    (ServedTool): its description is the finished text the agent reads.
+
+    `version` is a hash of the content, so it changes with every publish or unpublish that
+    changes what the MCP server gets, and stays when nothing did. It is also the ETag: with
+    `If-None-Match: <the ETag>` the answer is 304 without a body.
+    """
+    backends, specs = await offered(session)
+    tools = [spec.served() for spec in specs]
     content = {
         "backends": [spec.model_dump(mode="json") for spec in backends],
-        "tools": [spec.model_dump(mode="json") for spec in tools],
+        "tools": [tool.model_dump(mode="json") for tool in tools],
     }
     version = feed_version(content, response, if_none_match)  # 304 when the caller has it already
     return PublishedCatalog(version=version, backends=backends, tools=tools)

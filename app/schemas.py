@@ -73,8 +73,9 @@ class ProjectList(ApiModel):
 
 # ---- The tool catalog -----------------------------------------------------------------------
 #
-# BackendSpec and ToolSpec are the contract with the MCP server (staat-mcp), which fetches them
+# BackendSpec and ServedTool are the contract with the MCP server (staat-mcp), which fetches them
 # from GET /api/catalog/published and keeps read-side copies (src/staat_mcp/catalog/specs.py).
+# ToolSpec is what is stored: a ServedTool is made from it (ToolSpec.served()).
 # tests/data/catalog.example.json is checked in both projects' tests, so the two cannot drift
 # apart unnoticed. JSON names are snake_case, as in the MCP server's config.yaml. A spec is
 # stored with every default filled in, so the MCP server never guesses one.
@@ -230,16 +231,38 @@ def empty(value: str) -> bool:
     return value == ""
 
 
-# The "Not for" section of a tool, in characters.
-NOT_FOR_MAX = 1000
-# Starts the "Not for" section in the description the agent reads (ToolSpec.agent_description).
-# The MCP server and the web app use the same text: change all three together.
-NOT_FOR_HEADING = "Do not use this tool for:"
+# ---- A tool: what an author writes (ToolSpec) and what the MCP server runs (ServedTool) ---------
+#
+# A model picks tools by their name, description and argument schema only, and MCP has no field
+# for "when to use", "when not to use", "what is needed first" or "what comes back". So an author
+# writes those as fields of their own, and ToolSpec.served() joins them into the one description
+# the agent reads. That is the only place they are joined: the MCP server and the web app get
+# the finished text and add nothing to it.
+
+# The sections under a tool's description, in the order the agent reads them: the field of
+# ToolSpec and the line that starts it.
+DESCRIPTION_SECTIONS = (
+    ("use_when", "Use this tool when:"),
+    ("not_for", "Do not use this tool for:"),
+    ("prerequisites", "Before calling:"),
+    ("output", "Returns:"),
+)
+# Each of those sections, in characters.
+TOOL_SECTION_MAX = 1000
 # The longest tool description the agents' model API accepts. OpenAI and Azure OpenAI refuse the
 # whole request when one tool's description is longer, so it is checked on publish, on the text
-# the agent gets: the description plus the "Not for" section.
+# the agent gets: the description with its sections.
 # https://learn.microsoft.com/azure/foundry/openai/how-to/function-calling
 AGENT_DESCRIPTION_MAX = 1024
+
+# What a tool does to the world. It cannot be told from the HTTP method (a search is often a
+# POST), so the author says it.
+#   READ     only reads; nothing changes anywhere
+#   PREPARE  creates or changes something that has no effect outside until a person acts on it
+#            (a draft, a proposal)
+#   ACT      has an effect outside the conversation (sends, submits, books, deletes)
+ActionType = Literal["READ", "PREPARE", "ACT"]
+ACTION_TYPES: tuple[ActionType, ...] = ("READ", "PREPARE", "ACT")  # lowest to highest
 
 
 class ToolAnnotations(Spec):
@@ -259,26 +282,17 @@ class ToolAnnotations(Spec):
 PATH_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-class ToolSpec(Spec):
-    """One tool for the agents: one call to a backend. The agent sees it as `<group>_<name>`."""
+class ServedTool(Spec):
+    """A tool as the MCP server runs it, and as GET /published sends it: one call to a backend.
+    The agent sees it as `<group>_<name>`, with `description` exactly as written here.
+
+    Made by ToolSpec.served(); never stored. It is the contract with the MCP server, which keeps
+    a read-side copy (src/staat_mcp/catalog/specs.py) and refuses fields it does not know: a new
+    field here needs the MCP server first."""
 
     name: CatalogName
     group: CatalogName
-    description: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=TOOL_DESCRIPTION_MAX)
-    ]
-    # MCP has no field for this: the MCP server adds it to the description the agent reads, under
-    # "Do not use this tool for:". Left out of the JSON when empty, for two reasons: an MCP
-    # server that does not know the field yet still loads every tool without one, and a tool
-    # published before this field existed does not show as "changed" when its draft is saved
-    # again (the state compares the draft's JSON with the published JSON).
-    not_for: Annotated[str, StringConstraints(strip_whitespace=True, max_length=NOT_FOR_MAX)] = Field(
-        default="",
-        exclude_if=empty,
-        description="When the agent must not use this tool, one case per line, with the tool to use "
-        'instead: "Looking up clients: use insights_get instead." The agent reads it under the '
-        'description, after "Do not use this tool for:".',
-    )
+    description: str = Field(min_length=1)
     annotations: ToolAnnotations = ToolAnnotations()
     enabled: bool = True
     input_schema: dict[str, JsonValue] = Field(
@@ -321,23 +335,126 @@ class ToolSpec(Spec):
             raise ValueError(f"group_name must be at most {TOOL_NAME_MAX} characters")
         return self
 
-    @model_validator(mode="after")
-    def not_too_large(self) -> Self:
-        check_spec_size(self, "tool")
-        return self
-
     @property
     def tool_name(self) -> str:
         """The name the agent sees, and the tool's name in the catalog."""
         return f"{self.group}_{self.name}"
 
-    @property
-    def agent_description(self) -> str:
-        """The description the agent reads, as the MCP server lists it: the description and,
-        when there is a "Not for" section, a blank line, NOT_FOR_HEADING and that section."""
-        if not self.not_for:
-            return self.description
-        return f"{self.description}\n\n{NOT_FOR_HEADING}\n{self.not_for}"
+
+# A section of the description: free text, one case per line.
+SectionText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=TOOL_SECTION_MAX)]
+
+
+class ToolSpec(ServedTool):
+    """One tool as its author writes it, and as it is stored (draft and published): the call to
+    the backend, the description in its parts, and how the tool is classified.
+
+    The fields added here are left out of the JSON when empty, so a tool saved before a field
+    existed does not show as "changed" when its draft is saved again (the state compares the
+    draft's JSON with the published JSON)."""
+
+    description: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=TOOL_DESCRIPTION_MAX)
+    ] = Field(description="What the tool does, in a sentence or two. The sections say the rest.")
+    use_when: SectionText = Field(
+        default="",
+        exclude_if=empty,
+        description="When the agent should use this tool, one case per line: "
+        '"The user asks for a client\'s retention pack."',
+    )
+    not_for: SectionText = Field(
+        default="",
+        exclude_if=empty,
+        description="When the agent must not use this tool, one case per line, with the tool to use "
+        'instead: "Looking up clients: use insights_get instead."',
+    )
+    prerequisites: SectionText = Field(
+        default="",
+        exclude_if=empty,
+        description="What must be true or known before the call, one per line: "
+        '"A client_id from contacts_search."',
+    )
+    output: SectionText = Field(
+        default="", exclude_if=empty, description="What the tool returns, as the agent gets it."
+    )
+    sensitivity: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] = Field(
+        default="",
+        exclude_if=empty,
+        description="The data classification of what the tool returns: one of "
+        "catalog.sensitivity_levels (checked on publish). For people, the register and the "
+        "agents' prompt; it is not sent with the tool.",
+    )
+    action_type: ActionType | None = Field(
+        default=None,
+        exclude_if=unset,
+        description="READ: only reads. PREPARE: makes something that has no effect until a person "
+        "acts on it. ACT: has an effect outside the conversation. Needed to publish; it decides "
+        "the readOnlyHint the agent gets.",
+    )
+
+    @model_validator(mode="after")
+    def not_too_large(self) -> Self:
+        check_spec_size(self, "tool")
+        return self
+
+    def served(self) -> ServedTool:
+        """The tool as the MCP server gets it.
+
+        The description is the description, then each section that is filled: a blank line, the
+        section's heading (DESCRIPTION_SECTIONS) and the text as written. When the tool has an
+        action type, that decides `readOnlyHint`: true for READ, false otherwise. The fields that
+        are only for authors and the register (the sections, sensitivity, action_type) are not
+        part of it."""
+        description = self.description
+        for field, heading in DESCRIPTION_SECTIONS:
+            if text := getattr(self, field):
+                description += f"\n\n{heading}\n{text}"
+        annotations = self.annotations
+        if self.action_type is not None:
+            annotations = annotations.model_copy(update={"read_only_hint": self.action_type == "READ"})
+        values = {name: getattr(self, name) for name in ServedTool.model_fields}
+        return ServedTool.model_validate(values | {"description": description, "annotations": annotations})
+
+
+class Problem(ApiModel):
+    """One thing publishing would refuse."""
+
+    field: str = Field(description="The field of the spec; empty when it is about the whole spec.")
+    message: str
+
+
+class ToolCheck(ApiModel):
+    """A tool draft as the API sees it: what the MCP server would get, and what publishing would
+    refuse. The web app shows this instead of working either out itself."""
+
+    served: ServedTool = Field(description="The tool as the MCP server runs it and the agent sees it.")
+    description_length: int = Field(description="Characters of served.description.")
+    description_limit: int = Field(description="The most the agents' model accepts for a tool.")
+    problems: list[Problem]
+
+
+class CatalogOptions(ApiModel):
+    """The choices of a tool's classification fields, for the web app's editor."""
+
+    action_types: list[ActionType] = Field(description="Lowest to highest.")
+    sensitivity_levels: list[str] = Field(description="catalog.sensitivity_levels, lowest to highest.")
+    description_limit: int = Field(description="The most the agents' model accepts for a tool.")
+
+
+class ToolNames(ApiModel):
+    tools: list[str] = Field(max_length=100, description="Tool names as the agent sees them.")
+
+
+class Classification(ApiModel):
+    """How a set of tools is classified together, such as the tools of a skill: the highest
+    action type and the highest sensitivity among them."""
+
+    action_type: ActionType | None = Field(description="Null when no tool says.")
+    sensitivity: str | None = Field(description="Null when no tool says.")
+    unknown: list[str] = Field(
+        description="The tools that are not published in the catalog, or have no action type: "
+        "the classification may be higher than shown."
+    )
 
 
 class CatalogEntry(ApiModel):
@@ -355,6 +472,12 @@ class CatalogEntry(ApiModel):
     published_by: str | None = Field(description="Entra object id of the admin who published it.")
     published_by_name: str | None = Field(description="Their display name then.")
     published_at: datetime | None
+    agent_description: str | None = Field(
+        default=None,
+        description="A tool's description as the agent reads it (ServedTool.description): of what is "
+        "published, else of the draft. Null for a backend, and for a tool whose stored spec no "
+        "longer fits the model.",
+    )
 
 
 class CatalogEntryList(ApiModel):
@@ -427,7 +550,7 @@ class PublishedCatalog(BaseModel):
 
     version: str = Field(description="Changes whenever the content changes; also the ETag.")
     backends: list[BackendSpec]
-    tools: list[ToolSpec]
+    tools: list[ServedTool]
 
 
 # ---- Skills ---------------------------------------------------------------------------------
@@ -625,3 +748,67 @@ class PublishedSkills(ApiModel):
     default_skills: list[str] = Field(
         description="The agent's default skills, in order; only published ones. Empty without agentId."
     )
+
+
+# ---- The agents' prompt ---------------------------------------------------------------------
+#
+# The part of an agent's system prompt that is about its tools and skills is not written by
+# hand: the API writes it from the published catalog and skills, through a template an admin
+# edits (app/prompt_render.py). PromptSpec is that template, stored per agent with a draft and
+# what is published, like a catalog record.
+
+PROMPT_TEMPLATE_MAX = 20_000  # characters of a template
+PROMPT_TEXT_MAX = 30_000  # characters of the text a template may produce
+# The row for the agents that have no template of their own.
+DEFAULT_PROMPT = "default"
+# Paths under /api/prompts that are not agents, so no template may have these names.
+RESERVED_PROMPT_NAMES = ("published", "preview")
+
+
+class PromptSpec(Spec):
+    """The prompt template of one agent."""
+
+    name: str = Field(max_length=128, description='The agent\'s id, as it sends it as agentId; or "default".')
+    template: str = Field(
+        default="",
+        max_length=PROMPT_TEMPLATE_MAX,
+        description="A Jinja template. What it may use is in app/prompt_render.py; a name it "
+        "misspells is an error on publish. Needed to publish.",
+    )
+
+
+class PromptList(ApiModel):
+    items: list[CatalogEntry] = Field(description="The stored templates, by name.")
+    builtin_template: str = Field(
+        description="The template used while neither the agent nor `default` has a published one."
+    )
+    fields: dict[str, str] = Field(description="What a template may use: the name, and what it holds.")
+
+
+class PromptPreviewIn(ApiModel):
+    template: str = Field(max_length=PROMPT_TEMPLATE_MAX)
+    agent_id: str = Field(max_length=128, description="The agent the text would be for.")
+    skills: list[str] | None = Field(
+        default=None, max_length=AGENT_DEFAULTS_MAX, description="Null: the agent's default skills."
+    )
+
+
+class PromptPreview(ApiModel):
+    """A template rendered on the catalog and skills as they are published now."""
+
+    text: str = Field(description="Empty when the template has a problem.")
+    length: int
+    limit: int = Field(description="The most characters a template may produce.")
+    problems: list[Problem]
+
+
+class PublishedPrompt(ApiModel):
+    """What an agent fetches: the part of its system prompt about its tools and skills."""
+
+    version: str = Field(description="Changes whenever the text changes; also the ETag.")
+    agent_id: str
+    template: str = Field(
+        description='Whose template wrote it: the agent\'s id, "default", or "builtin" when neither '
+        "has a published one."
+    )
+    text: str

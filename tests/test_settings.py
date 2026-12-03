@@ -28,6 +28,7 @@ database:
 catalog:
   allowed_hosts: [Orders.Example.com]
   admin_users: ['012345', "7"]
+  sensitivity_levels: [Internal, Confidential]
 user_claims:
   gpn: user_gpn
 cors_origins:
@@ -63,6 +64,7 @@ def test_prod_changes_single_keys(tmp_path):
     assert read.entra.api_audience == ["api://one", "two"]
     assert read.catalog.allowed_hosts == ["orders.example.com"]  # lowercase, as a URL's host
     assert read.catalog.admin_users == ["012345", "7"]
+    assert read.catalog.sensitivity_levels == ["Internal", "Confidential"]  # lowest first
 
 
 def test_settings_come_only_from_the_yaml_files(tmp_path, monkeypatch):
@@ -107,6 +109,7 @@ def test_the_password_is_required(tmp_path, monkeypatch):
         ("databse:\n  host: x\n", "databse"),  # misspelt section
         ("catalog:\n  allowed_hosts: ['']\n", "catalog.allowed_hosts.0"),
         ("catalog:\n  admin_users: ['']\n", "catalog.admin_users.0"),
+        ("catalog:\n  sensitivity_levels: ['']\n", "catalog.sensitivity_levels.0"),
         ("user_claims:\n  gpn: ''\n", "user_claims.gpn"),
     ],
 )

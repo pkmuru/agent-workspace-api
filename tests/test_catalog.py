@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 
@@ -35,6 +36,7 @@ TOOL = {
     "backend": "orders",
     "method": "GET",
     "path": "/orders/{order_id}",
+    "action_type": "READ",  # needed to publish
 }
 
 
@@ -95,7 +97,9 @@ def test_create_read_replace_and_delete_drafts(api):
         "publishedBy",
         "publishedByName",
         "publishedAt",
+        "agentDescription",
     }
+    assert created["agentDescription"] is None  # only a tool has one
     # Stored with every default filled in, the trailing / gone.
     draft = created["draft"]
     assert draft["base_url"] == "https://orders.example.com/api"
@@ -217,24 +221,218 @@ def test_annotations_are_the_mcp_hints_and_unset_ones_are_left_out(api):
     assert save(api, "tools", "orders_get", TOOL)["draft"]["annotations"] == {}
 
 
-def test_not_for_is_trimmed_limited_and_left_out_when_empty(api, sign):
-    not_for = "Listing orders: ask the assistant instead.\nCancelling an order."
-    assert (
-        save(api, "tools", "orders_get", TOOL | {"not_for": f"  {not_for}\n"})["draft"]["not_for"] == not_for
-    )
-    assert put(api, "tools", "orders_get", TOOL | {"not_for": "x" * 1001}).status_code == 422
-    assert save(api, "tools", "orders_get", TOOL | {"not_for": "x" * 1000})["state"] == "draft"
-    # Empty is left out, so an MCP server that does not know the field still loads the tool.
-    assert "not_for" not in save(api, "tools", "orders_get", TOOL | {"not_for": " \n "})["draft"]
-    assert "not_for" not in save(api, "tools", "orders_get", TOOL)["draft"]
+SECTIONS = ("use_when", "not_for", "prerequisites", "output")
+AUTHOR_ONLY = (*SECTIONS, "sensitivity", "action_type")  # stored, never sent to the MCP server
 
+
+def test_the_sections_are_trimmed_limited_and_left_out_when_empty(api):
+    text = "Listing orders: ask the assistant instead.\nCancelling an order."
+    for section in SECTIONS:
+        assert save(api, "tools", "orders_get", TOOL | {section: f"  {text}\n"})["draft"][section] == text
+        assert put(api, "tools", "orders_get", TOOL | {section: "x" * 1001}).status_code == 422
+        assert save(api, "tools", "orders_get", TOOL | {section: "x" * 1000})["state"] == "draft"
+        # Empty is left out, so a tool saved before the field existed does not show as changed.
+        assert section not in save(api, "tools", "orders_get", TOOL | {section: " \n "})["draft"]
+    draft = save(api, "tools", "orders_get", {k: v for k, v in TOOL.items() if k != "action_type"})["draft"]
+    assert not set(AUTHOR_ONLY) & set(draft)
+    assert put(api, "tools", "orders_get", TOOL | {"action_type": "WRITE"}).status_code == 422
+    assert put(api, "tools", "orders_get", TOOL | {"sensitivity": "x" * 65}).status_code == 422
+
+
+WITH_SECTIONS = TOOL | {
+    "use_when": "The user names an order id.",
+    "not_for": "  Listing orders: use orders_list instead.\nCancelling.\n",
+    "prerequisites": "An order id, such as A-1001.",
+    "output": "The order's status and amount.",
+    "sensitivity": "Internal",
+}
+AS_THE_AGENT_READS_IT = (
+    "Get an order.\n\n"
+    "Use this tool when:\nThe user names an order id.\n\n"
+    "Do not use this tool for:\nListing orders: use orders_list instead.\nCancelling.\n\n"
+    "Before calling:\nAn order id, such as A-1001.\n\n"
+    "Returns:\nThe order's status and amount."
+)
+
+
+def test_a_served_tool_has_the_finished_description_and_no_author_fields():
+    plain = ToolSpec.model_validate(TOOL).served()
+    assert plain.description == "Get an order."
+    assert ToolSpec.model_validate(TOOL | {"not_for": " \n "}).served().description == "Get an order."
+
+    served = ToolSpec.model_validate(WITH_SECTIONS).served()
+    assert served.description == AS_THE_AGENT_READS_IT
+    assert not set(AUTHOR_ONLY) & set(served.model_dump())
+    only_one = ToolSpec.model_validate(TOOL | {"output": "The order."}).served()
+    assert only_one.description == "Get an order.\n\nReturns:\nThe order."
+
+
+def test_the_action_type_decides_the_read_only_hint_that_is_served():
+    def hints(**changes: Any) -> dict:
+        return ToolSpec.model_validate(TOOL | changes).served().model_dump(mode="json")["annotations"]
+
+    assert hints() == {"readOnlyHint": True}
+    assert hints(action_type="PREPARE") == {"readOnlyHint": False}
+    assert hints(action_type="ACT", annotations={"destructiveHint": True, "title": "Cancel"}) == {
+        "title": "Cancel",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+    }
+    # A tool stored before action types existed is served with the hints it has.
+    assert hints(action_type=None) == {}
+    assert hints(action_type=None, annotations={"readOnlyHint": True}) == {"readOnlyHint": True}
+
+
+def test_the_mcp_server_gets_served_tools(api, sign):
     orders_backend_and_tool(api)
-    feed = api.get("/api/catalog/published", headers=bearer(sign())).json()
-    assert "not_for" not in feed["tools"][0]
-    save(api, "tools", "orders_get", TOOL | {"not_for": not_for})
+    save(api, "tools", "orders_get", WITH_SECTIONS)
+    assert api.get("/api/catalog/tools/orders_get").json()["agentDescription"] == "Get an order."  # published
+    published = published_ok(api, "tools", "orders_get")
+    assert published["agentDescription"] == AS_THE_AGENT_READS_IT
+    assert published["published"]["use_when"] == "The user names an order id."  # stored in its parts
+
+    tool = api.get("/api/catalog/published", headers=bearer(sign())).json()["tools"][0]
+    assert tool["description"] == AS_THE_AGENT_READS_IT
+    assert tool["annotations"] == {"readOnlyHint": True}
+    assert not set(AUTHOR_ONLY) & set(tool)
+
+
+def test_publish_needs_an_action_type_that_agrees_with_the_hints(api):
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+
+    def refused(**changes: Any) -> set[tuple[str, str]]:
+        save(api, "tools", "orders_get", TOOL | changes)
+        return problems(publish(api, "tools", "orders_get"))
+
+    save(api, "tools", "orders_get", {k: v for k, v in TOOL.items() if k != "action_type"})
+    assert problems(publish(api, "tools", "orders_get")) == {
+        ("action_type", "Say what the tool does: READ, PREPARE or ACT.")
+    }
+    assert refused(annotations={"readOnlyHint": False, "destructiveHint": True}) == {
+        ("annotations", "The action type is READ, but the read-only hint is off."),
+        ("annotations", "The action type is READ, but the destructive hint is on."),
+    }
+    assert refused(action_type="ACT", annotations={"readOnlyHint": True}) == {
+        ("annotations", "The action type is ACT, but the read-only hint is on.")
+    }
+    assert refused(sensitivity="Secret") == {
+        ("sensitivity", "Secret is not one of catalog.sensitivity_levels (Public, Internal, Confidential).")
+    }
+    for fine in (
+        {"annotations": {"readOnlyHint": True}, "sensitivity": "Confidential"},
+        {"action_type": "PREPARE", "annotations": {"readOnlyHint": False}},
+        {"action_type": "ACT", "annotations": {"destructiveHint": True}},
+    ):
+        save(api, "tools", "orders_get", TOOL | fine)
+        published_ok(api, "tools", "orders_get")
+
+
+def test_check_shows_a_draft_as_served_with_what_publish_would_refuse(api):
+    """The web app's "What the agent sees", its checks and its test call all come from here."""
+    response = api.post("/api/catalog/tools/check", json=WITH_SECTIONS)  # any signed-in user
+    assert response.status_code == 200, response.text
+    check = response.json()
+    assert set(check) == {"served", "descriptionLength", "descriptionLimit", "problems"}
+    assert check["served"] == ToolSpec.model_validate(WITH_SECTIONS).served().model_dump(mode="json")
+    assert (check["descriptionLength"], check["descriptionLimit"]) == (len(AS_THE_AGENT_READS_IT), 1024)
+    assert check["problems"] == [{"field": "backend", "message": "The backend orders does not exist."}]
+    assert api.get("/api/catalog/tools/orders_get").status_code == 404  # nothing is stored
+
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+    assert api.post("/api/catalog/tools/check", json=WITH_SECTIONS).json()["problems"] == []
+    long = api.post("/api/catalog/tools/check", json=TOOL | {"description": "x" * 1025}).json()
+    assert [p["field"] for p in long["problems"]] == ["description"]
+    # A field that cannot be saved cannot be checked either: 422, as for a save.
+    assert api.post("/api/catalog/tools/check", json=TOOL | {"method": "HEAD"}).status_code == 422
+
+
+def test_options_are_the_choices_of_the_classification_fields(api):
+    assert api.get("/api/catalog/options").json() == {
+        "actionTypes": ["READ", "PREPARE", "ACT"],
+        "sensitivityLevels": ["Public", "Internal", "Confidential"],
+        "descriptionLimit": 1024,
+    }
+
+
+def classified_tools(api: TestClient) -> None:
+    """Three tools: a published READ of Internal data, a published PREPARE of Confidential data,
+    and a draft without an action type."""
+    orders_backend_and_tool(api)
+    save(api, "tools", "orders_get", TOOL | {"sensitivity": "Internal"})
     published_ok(api, "tools", "orders_get")
-    feed = api.get("/api/catalog/published", headers=bearer(sign())).json()
-    assert feed["tools"][0]["not_for"] == not_for
+    draft = TOOL | {"name": "draft", "action_type": "PREPARE", "sensitivity": "Confidential"}
+    save(api, "tools", "orders_draft", draft)
+    published_ok(api, "tools", "orders_draft")
+    save(
+        api, "tools", "orders_note", {k: v for k, v in TOOL.items() if k != "action_type"} | {"name": "note"}
+    )
+
+
+def test_classification_is_the_highest_of_the_tools(api):
+    classified_tools(api)
+
+    def classification(*tools: str) -> dict:
+        response = api.post("/api/catalog/classification", json={"tools": list(tools)})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert classification("orders_get") == {"actionType": "READ", "sensitivity": "Internal", "unknown": []}
+    assert classification("orders_get", "orders_draft") == {
+        "actionType": "PREPARE",
+        "sensitivity": "Confidential",
+        "unknown": [],
+    }
+    # A tool without an action type, or not in the catalog: the answer may be too low, and says so.
+    assert classification("orders_get", "orders_note", "send_email") == {
+        "actionType": "READ",
+        "sensitivity": "Internal",
+        "unknown": ["orders_note", "send_email"],
+    }
+    assert classification() == {"actionType": None, "sensitivity": None, "unknown": []}
+
+
+def test_the_register_lists_what_the_agents_get_in_the_templates_shape(api):
+    classified_tools(api)
+    save(api, "tools", "orders_get", WITH_SECTIONS)
+    published_ok(api, "tools", "orders_get")
+    skill = {
+        "name": "order-help",
+        "description": "Answer questions about an order. Use when the user names an order id.",
+        "instructions": "Call `orders_get`.",
+        "tools": ["orders_get", "orders_draft", "send_email"],
+    }
+    assert api.put("/api/skills/order-help", json=skill, headers=ADMIN).status_code == 200
+    assert api.post("/api/skills/order-help/publish", headers=ADMIN).status_code == 200
+
+    response = api.get("/api/catalog/register")
+    assert response.headers["content-type"] == "application/yaml"
+    document = yaml.safe_load(response.text)
+    assert document == api.get("/api/catalog/register?format=json").json()
+    assert [tool["name"] for tool in document["tools"]] == ["orders_draft", "orders_get"]  # published only
+    assert document["tools"][1] == {
+        "name": "orders_get",
+        "description": "Get an order.",
+        "use_when": ["The user names an order id."],
+        "do_not_use_when": ["Listing orders: use orders_list instead.", "Cancelling."],
+        "inputs": ["order_id (string)"],
+        "output": "The order's status and amount.",
+        "prerequisites": ["An order id, such as A-1001."],
+        "sensitivity": "Internal",
+        "action_type": "READ",
+    }
+    assert document["skills"] == [
+        {
+            "name": "order-help",
+            "description": "Answer questions about an order. Use when the user names an order id.",
+            "tools": ["orders_get", "orders_draft", "send_email"],
+            "sensitivity": "Confidential",
+            "action_type": "PREPARE",
+            "unclassified_tools": ["send_email"],
+        }
+    ]
+    assert api.get("/api/catalog/register?format=xml").status_code == 422
 
 
 # ---- Publish ---------------------------------------------------------------------------------
@@ -309,7 +507,7 @@ def test_publish_reports_every_problem_at_once(api):
 
 def test_publish_refuses_a_description_longer_than_the_model_accepts(api):
     """OpenAI and Azure OpenAI refuse a tool description over 1,024 characters. What counts is
-    the text the agent gets: the description plus the "Not for" section and its heading."""
+    the text the agent gets: the description with its sections and their headings."""
     save(api, "backends", "orders", BACKEND)
     published_ok(api, "backends", "orders")
 
@@ -324,27 +522,18 @@ def test_publish_refuses_a_description_longer_than_the_model_accepts(api):
     # 1,000 + a blank line + "Do not use this tool for:" + a line break + 10 = 1,038.
     save(api, "tools", "orders_get", TOOL | {"description": "x" * 1000, "not_for": "y" * 10})
     message = (
-        'The description with its "Not for" section is 1,038 characters; the agents\' model accepts at most '
+        "The description with its sections is 1,038 characters; the agents' model accepts at most "
         "1,024 for a tool. Shorten it."
     )
     assert problems(publish(api, "tools", "orders_get")) == {("not_for", message)}
+    # The problem is on the last section that is filled.
+    save(api, "tools", "orders_get", TOOL | {"description": "x" * 1000, "not_for": "y", "output": "z" * 10})
+    assert fields(publish(api, "tools", "orders_get")) == ["output"]
 
     save(api, "tools", "orders_get", TOOL | {"description": "x" * 986, "not_for": "y" * 10})  # 1,024
     published_ok(api, "tools", "orders_get")
     save(api, "tools", "orders_get", TOOL | {"description": "x" * 1024})
     published_ok(api, "tools", "orders_get")
-
-
-def test_the_description_the_agent_reads_is_joined_as_the_mcp_server_does():
-    # The same strings as in the MCP server's test (tests/test_catalog_specs.py there).
-    assert ToolSpec.model_validate(TOOL).agent_description == "Get an order."
-    assert ToolSpec.model_validate(TOOL | {"not_for": " \n "}).agent_description == "Get an order."
-    spec = ToolSpec.model_validate(
-        TOOL | {"not_for": "  Listing orders: use orders_list instead.\nCancelling.\n"}
-    )
-    assert spec.agent_description == (
-        "Get an order.\n\nDo not use this tool for:\nListing orders: use orders_list instead.\nCancelling."
-    )
 
 
 def test_error_messages_are_templates_too(api):
@@ -631,7 +820,7 @@ def test_published_has_an_etag_and_a_version_that_follows_publish_and_unpublish(
 
 def test_the_example_catalog_fits_the_spec_models_completely():
     """tests/data/catalog.example.json is also read by the MCP server's tests. It lists every
-    field, defaults included, as GET /published sends it."""
+    field, defaults included, as GET /published sends it: its tools are served tools."""
     example = json.loads(EXAMPLE.read_text())
     assert PublishedCatalog.model_validate(example).model_dump(mode="json") == example
 
@@ -651,7 +840,8 @@ def test_publishing_the_example_records_serves_the_same_documents(api, sign):
         published_ok(api, "backends", backend["name"])
     for tool in example["tools"]:
         name = f"{tool['group']}_{tool['name']}"
-        save(api, "tools", name, tool)
+        # A served tool is also a tool an author could have written, once it says what it does.
+        save(api, "tools", name, tool | {"action_type": "READ"})
         published_ok(api, "tools", name)
     catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
     assert catalog | {"version": "example"} == example

@@ -44,9 +44,11 @@ class ProjectThread(Base):
 
 
 class CatalogRecord:
-    """The columns of catalog_backends and catalog_tools: one backend or tool of the catalog.
+    """The columns of catalog_backends, catalog_tools and agent_prompts: one record with a draft
+    and what is published.
 
-    `draft` and `published` hold a whole BackendSpec or ToolSpec (app/schemas.py) as JSON.
+    `draft` and `published` hold a whole spec (BackendSpec, ToolSpec, PromptSpec in
+    app/schemas.py) as JSON.
     none_as_null: Python None is SQL NULL (not published), not the JSON value `null`.
     """
 
@@ -77,6 +79,27 @@ class CatalogRevision(Base):
     __tablename__ = "catalog_revisions"
 
     kind: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    spec: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    published_by: Mapped[str]
+    published_by_name: Mapped[str]
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AgentPrompt(CatalogRecord, Base):
+    """The prompt template of one agent, with a draft and what is published, as a catalog record.
+    `name` is the agent's id, or "default" for the agents that have none of their own. `draft`
+    and `published` hold a whole PromptSpec."""
+
+    __tablename__ = "agent_prompts"
+
+
+class AgentPromptRevision(Base):
+    """A published prompt template, kept for the history."""
+
+    __tablename__ = "agent_prompt_revisions"
+
     name: Mapped[str] = mapped_column(primary_key=True)
     version: Mapped[int] = mapped_column(primary_key=True)
     spec: Mapped[dict[str, Any]] = mapped_column(JSONB)

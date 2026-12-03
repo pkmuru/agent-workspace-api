@@ -72,6 +72,7 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `database.schema_name` | The schema with the app's tables (`staat`); the app's only search path |
 | `catalog.allowed_hosts` | Optional. Empty (the default): a backend's `base_url` may name any host. Not empty: only these hosts, checked on publish |
 | `catalog.admin_users` | GPNs of the people who may change, publish and delete catalog entries, **in quotes** (`['12345678', '012323']`): a GPN can start with 0, so an unquoted number stops the start |
+| `catalog.sensitivity_levels` | The data classification labels a tool's `sensitivity` may name, **lowest first**, e.g. `[Public, Internal, Confidential]`. The order decides which of two labels is higher. Empty (the default): no tool can name one |
 | `user_claims.gpn` | Name of the access token claim that holds the user's GPN (`user_gpn`); see [The tool catalog](#the-tool-catalog) |
 | `cors_origins` | List of the web app's origins |
 | `DATABASE_PASSWORD` | Credential: environment variable (or `.env`) only |
@@ -93,7 +94,11 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `DELETE /api/projects/{id}` | 204. Its chats are not deleted; they just leave the project |
 | `PUT /api/threads/{thread_id}/project` `{projectId}` | 204. Puts the chat in that project (and out of any other); `null` takes it out |
 | `GET /api/catalog/access` | `{canEdit, reason}`: whether the caller may edit the catalog; `reason` (else `null`) is the 403 text an edit would get |
-| `GET /api/catalog/backends`, `GET /api/catalog/tools` | `{items: [{name, draft, published, state, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt}]}`, by name. `state`: `draft`, `published` or `changed` |
+| `GET /api/catalog/options` | `{actionTypes, sensitivityLevels, descriptionLimit}`: the choices of a tool's classification fields, lowest first, and the most characters the agents' model accepts for a tool's description |
+| `GET /api/catalog/backends`, `GET /api/catalog/tools` | `{items: [{name, draft, published, state, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt, agentDescription}]}`, by name. `state`: `draft`, `published` or `changed`. `agentDescription`: a tool's description as the agent reads it (of what is published, else of the draft); `null` for a backend |
+| `POST /api/catalog/tools/check` `ToolSpec` | A draft as the API sees it: `{served, descriptionLength, descriptionLimit, problems: [{field, message}]}`. `served` is the tool as the MCP server would get it; `problems` is everything publishing would refuse. Nothing is stored. A field that could not be saved: 422 |
+| `POST /api/catalog/classification` `{tools}` | `{actionType, sensitivity, unknown}`: the highest action type and sensitivity among those tools (what is published, else the draft), for a skill that links them. `unknown`: the tools that are not in the catalog or do not say |
+| `GET /api/catalog/register?format=yaml\|json` | [The register](#the-register): every tool and skill the agents get, in the governance template's shape. YAML by default |
 | `GET /api/catalog/{kind}/{name}` | One entry (`kind`: `backends` or `tools`). 404 |
 | `PUT /api/catalog/backends/{name}` `BackendSpec`, `PUT /api/catalog/tools/{name}` `ToolSpec` | **Admin.** Creates the entry or replaces its draft; the published spec stays. A tool's `name` here is `<group>_<name>`. The path and the spec must name the same; only single fields are checked (422) |
 | `DELETE /api/catalog/{kind}/{name}` | **Admin.** 204; the revisions stay. A backend that a tool uses (draft or published): 409 |
@@ -103,7 +108,7 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `POST /api/catalog/{kind}/{name}/revisions/{version}/restore` | **Admin.** That revision becomes the draft (also of a deleted entry); publish it to serve it |
 | `POST /api/catalog/openapi/operations` `{spec}` | **Admin.** The endpoints of an OpenAPI 3 spec (JSON or YAML text, at most 5 MB): `{title, version, server, security, suggestedBackend, operations: [{id, method, path, operationId, summary, tags, deprecated, toolName, unsupported}]}`. Nothing is stored. A spec it cannot read: 422 with the reason |
 | `POST /api/catalog/openapi/tool` `{spec, operation, backend}` | **Admin.** One endpoint (`operation`: its `id`, `GET /orders/{id}`) as `{tool: ToolSpec, warnings}`, naming `backend`, which need not exist yet. Nothing is stored; the web app saves it with `PUT /api/catalog/tools/{name}`. Unknown or unsupported endpoint: 422 |
-| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools}`: what is published and enabled (a tool only with its backend). `ETag`; 304 to a matching `If-None-Match` |
+| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools}`: what is published and enabled (a tool only with its backend). A tool comes as a `ServedTool`: its description is the finished text the agent reads. `ETag`; 304 to a matching `If-None-Match` |
 | `GET /api/skills` | `{items: [{name, description, tools, state, publishedRevision, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt}]}`, by name; without instructions and files. `description` and `tools` are the draft's |
 | `GET /api/skills/{name}` | One skill: the list's fields plus `draft` and `published` (both `SkillSpec`; `published` is `null` when not published). 404 |
 | `PUT /api/skills/{name}` `SkillSpec` | **Admin.** Creates the skill or replaces its draft. The path and the spec must name the same; only shape and sizes are checked (422) |
@@ -118,6 +123,15 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `DELETE /api/skills/agents/{agent_id}` | **Admin.** 204: the agent has no defaults |
 | `GET /api/skills/published?agentId=` | Any valid token for this API, also an **agent's** app-only token. `{version, items: [{name, description, revision}], defaultSkills}`. `ETag`; 304 to a matching `If-None-Match` |
 | `GET /api/skills/{name}/revisions/{version}` | Any valid token for this API. `{name, version, bundle: SkillSpec, publishedBy, publishedByName, publishedAt}`: one revision, as the agent loads it. 404 |
+| `GET /api/prompts` | `{items, builtinTemplate, fields}`: the stored [prompt templates](#the-agents-prompt) (entries as in the catalog), the built-in template, and what a template may use |
+| `GET /api/prompts/{name}` | One template's entry; `name` is an agent's id, or `default`. 404 |
+| `PUT /api/prompts/{name}` `{name, template}` | **Admin.** Creates the template or replaces its draft; what is published stays |
+| `DELETE /api/prompts/{name}` | **Admin.** 204; the revisions stay |
+| `POST /api/prompts/{name}/publish` | **Admin.** Checks that the draft renders; then it writes the agent's prompt, and a revision is added. Otherwise 422: `{detail: [{field, message}]}` |
+| `POST /api/prompts/{name}/unpublish` | **Admin.** The agent falls back to `default`, or the built-in template; the draft stays |
+| `GET /api/prompts/{name}/revisions`, `POST /api/prompts/{name}/revisions/{version}/restore` | As for the catalog; restore is **Admin** |
+| `POST /api/prompts/preview` `{template, agentId, skills}` | **Admin.** `{text, length, limit, problems}`: the template rendered on what is published now. Nothing is stored |
+| `GET /api/prompts/published?agentId=&skills=` | Any valid token for this API, also an **agent's** app-only token. `{version, agentId, template, text}`: the part of the agent's system prompt about its tools and skills, written now. `skills`: the conversation's skills (`a,b`; empty for none); without it the agent's defaults. `ETag`; 304 to a matching `If-None-Match` |
 | `GET /healthz` | The process is up (liveness probe, no sign-in) |
 | `GET /readyz` | The database answers, else 503 (readiness probe, no sign-in) |
 | `GET /docs`, `GET /openapi.json` | API docs (Scalar) and the OpenAPI description they show (no sign-in) |
@@ -134,15 +148,19 @@ app/core/db.py           the database engine, and one session per request
 app/core/security.py     reads and checks Entra access tokens
 app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep, CatalogAdminDep, get_catalog_reader
 app/api/helpers.py       error answers (404, 422 with problems) and the version and ETag of a polled feed
-app/api/routes/          health.py, people.py, projects.py, catalog.py, skills.py
+app/api/routes/          health.py, people.py, projects.py, catalog.py, skills.py, prompts.py
 app/models.py            the tables' columns (SQLAlchemy)
 app/schemas.py           request and response bodies (Pydantic, camelCase JSON), the catalog specs, SkillSpec
 app/catalog_openapi.py   import from OpenAPI: one endpoint of a spec as a catalog tool
+app/register.py          the register: published tools and skills in the governance template's shape
+app/prompt_render.py     the agents' prompt: a template rendered on the published tools and skills
+app/prompt_default.j2    the built-in prompt template
 app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
 sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
 config.yaml, config.<env>.yaml   settings, no passwords
-scripts/build_zip.py     builds the zip for Azure App Service; startup.sh starts it there
+scripts/                 build_zip.py builds the zip for Azure App Service, deploy_azure.py
+                         deploys it; startup.sh starts it there
 tests/                   tests/data/catalog.example.json: the catalog contract, shared with the MCP server;
                          tests/data/skills.example.json: the skills contract, for the agent's tests
 ```
@@ -151,8 +169,9 @@ tests/                   tests/data/catalog.example.json: the catalog contract, 
   (`entra.api_audience`), carry the user's object id (`oid`) and this API's scope
   (`entra.required_scope`), so a service's app-only token is refused. The exceptions are
   `GET /api/catalog/published`, which the MCP server calls with its app-only token (see
-  [The tool catalog](#the-tool-catalog)), and the two skills routes the agents call (see
-  [Skills](#skills)). A token for the Agent Server is
+  [The tool catalog](#the-tool-catalog)), and the routes the agents call: the two for skills
+  (see [Skills](#skills)) and `GET /api/prompts/published` (see
+  [The agents' prompt](#the-agents-prompt)). A token for the Agent Server is
   refused, so this API needs its own app registration (or its own scope) and the web app asks for
   a token per service. There is no switch to turn the check off; tests replace the dependency.
 - **Whose data.** Every project row has an `owner`, the caller's `oid`, and every statement
@@ -210,46 +229,86 @@ has none), for the web app to show.
 
 **The specs** are `BackendSpec` and `ToolSpec` in `app/schemas.py`, and in the API docs
 (`/docs`). Unlike the rest of this API their JSON names are snake_case, as in the MCP server's
-`config.yaml`. A spec is stored with every default filled in. `tests/data/catalog.example.json`
-shows a whole `/published` answer with a REST and an SSE tool; the MCP server's tests read the
-same document, so the two sides cannot drift apart unnoticed.
+`config.yaml`. A spec is stored with every default filled in.
 
 - Backend: `base_url`, `auth` (`obo`, `app`, `passthrough`, `api_key`, `none`), `scopes`,
   `api_key_ref` (the **name** of a secret the MCP server holds; no secret is ever stored here),
   `headers`, timeouts, `endpoints` (for the MCP server's Python tools), `probe_path`, `enabled`.
-- Tool: `name`, `group`, `description`, `not_for` (see below), `annotations`, `enabled`,
-  `input_schema` (JSON Schema), `backend`, `method`, `path` (with `{argument}`s), `mode`
-  (`rest`, `sse`) and `sse`, `query`/`body`/`headers` templates (`"${args.x}"` is the argument
-  x), `select` (JMESPath), `errors` (`{status, contains, message}`).
+- Tool: `name`, `group`, `description`, `annotations`, `enabled`, `input_schema` (JSON Schema),
+  `backend`, `method`, `path` (with `{argument}`s), `mode` (`rest`, `sse`) and `sse`,
+  `query`/`body`/`headers` templates (`"${args.x}"` is the argument x), `select` (JMESPath),
+  `errors` (`{status, contains, message}`). And the fields only its author and the register
+  need: the sections `use_when`, `not_for`, `prerequisites` and `output`, and the
+  classification `sensitivity` and `action_type`. Each is left out of the stored JSON when empty.
 
-**Not for.** `not_for` says when the agent must **not** use the tool: free text, one case per
-line, at most 1,000 characters. A model picks tools by their name, description and argument
-schema only; MCP has no field for "when not to use" (annotations are hints for the client
-application, not for the model). So the MCP server adds it to the description that
-`tools/list` gives the agent:
+**What is stored and what is served.** A `ToolSpec` is what an author writes and what is stored.
+The MCP server gets a `ServedTool`, which `ToolSpec.served()` makes from it:
+
+| | `ToolSpec` (stored) | `ServedTool` (`GET /published`) |
+|---|---|---|
+| `description` | What the tool does | The finished text the agent reads: the description, then each section that is filled |
+| `use_when`, `not_for`, `prerequisites`, `output` | Free text, one case per line, at most 1,000 characters each | Not there: they are in `description` |
+| `sensitivity`, `action_type` | The classification | Not there |
+| `annotations.readOnlyHint` | As written | Decided by `action_type`, when the tool has one: `true` for READ, `false` otherwise |
+| everything else | The call to the backend | The same |
+
+`served()` is the only place the description is put together. The MCP server lists the tool
+with the text it gets, and the web app shows "What the agent sees" from
+`POST /api/catalog/tools/check`; neither has a rule of its own. So a new section, or another
+order, is a change here alone. `tests/data/catalog.example.json` shows a whole `/published`
+answer with a REST and an SSE tool; the MCP server's tests read the same document, so the two
+sides cannot drift apart unnoticed.
+
+A model picks tools by their name, description and argument schema only; MCP has no field for
+"when to use", "when not to use", "what is needed first" or "what comes back" (annotations are
+hints for the client application, not for the model). That is why the sections go into the
+description:
 
 ```
-Get one order by its id: status, amount and the customer.
+Get one order by its id.
+
+Use this tool when:
+The user names an order id, such as A-1001.
 
 Do not use this tool for:
 Listing or searching orders: ask the assistant instead.
 Changing or cancelling an order.
+
+Before calling:
+An order id: one the user gave, or one from orders_search.
+
+Returns:
+The order's status, amount and customer.
 ```
 
-The rule: when `not_for` is empty, the description is unchanged. Otherwise the MCP server adds
-a blank line, `Do not use this tool for:` and `not_for` as written. The web app's "What the
-agent sees" uses the same rule.
+A section that is empty is left out with its heading; a tool without sections is served with
+its description unchanged. The headings are `DESCRIPTION_SECTIONS` in `app/schemas.py`.
 
 What works for the model:
 - Describe what the user wants ("Looking up clients"), not how the tool works.
-- Name the tool to use instead whenever there is one: a model follows a redirect much better
-  than a bare "don't".
-- List only the mix-ups that really happen.
+- In "Not for", name the tool to use instead whenever there is one: a model follows a redirect
+  much better than a bare "don't". List only the mix-ups that really happen.
+- In "Before calling", say where a needed value comes from ("A client_id from contacts_search").
+- Keep it short: all of it has to fit 1,024 characters (see below).
 
-An empty `not_for` is left out of the stored spec and of `GET /published`. The MCP server
-refuses fields it does not know and skips that record, so deploy the MCP server that knows
-`not_for` first. If the API goes first anyway, every tool without a "Not for" is served as
-before.
+**Classification.** Two fields say what a tool is, for people, for [the register](#the-register)
+and for [the agents' prompt](#the-agents-prompt):
+
+- `action_type`: what the tool does to the world. `READ`: it only reads. `PREPARE`: it creates
+  or changes something that has no effect until a person acts on it (a draft, a proposal).
+  `ACT`: it has an effect outside the conversation (sends, submits, books, deletes). It cannot
+  be told from the HTTP method (a search is often a POST), so the author says it, and publishing
+  needs it.
+- `sensitivity`: the data classification of what the tool returns, one of
+  `catalog.sensitivity_levels`. Optional.
+
+A skill has no classification of its own: it is the highest of its tools
+(`POST /api/catalog/classification`).
+
+**Deploying.** A `ServedTool` has exactly the fields the MCP server knew before the sections
+existed, without `not_for`. So the MCP server needs no change for this, and a field added to
+`ToolSpec` only never does. The MCP server refuses fields it does not know and skips that
+record: a field added to `ServedTool` needs the MCP server first.
 
 **Draft, then publish.** `PUT` saves a draft and checks single fields only, so a half-finished
 tool can be saved. Publishing checks the rest and answers 422 with every problem at once:
@@ -259,9 +318,15 @@ tool can be saved. Publishing checks the rest and answers 422 with every problem
 - tool: its backend exists and is published; `input_schema` is a valid JSON Schema; `select`
   is a valid JMESPath expression; every `{x}` in `path` and every `${args.x}` in the templates
   (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`; a template
-  holds no other `${...}` (not `${args.x.y}`, not `${args.}`); `sse` only with `mode: sse`.
+  holds no other `${...}` (not `${args.x.y}`, not `${args.}`); `sse` only with `mode: sse`; it
+  has an `action_type`, and its hints do not say otherwise (READ with the read-only hint off or
+  the destructive hint on; PREPARE or ACT with the read-only hint on); its `sensitivity`, when
+  it has one, is one of `catalog.sensitivity_levels`.
 
-**Limits on free text.** A tool's `description` has at most 4,000 characters, `not_for` 1,000,
+`POST /api/catalog/tools/check` answers the same problems for a draft without storing it, so
+the web app shows them while the admin types.
+
+**Limits on free text.** A tool's `description` has at most 4,000 characters, each section 1,000,
 and a whole tool or backend spec at most 50,000 characters as JSON. That one limit covers
 everything inside it (templates, `input_schema`, error messages, headers), so there is no limit
 per field. The limits are generous on purpose: they stop megabytes stored by accident (a pasted
@@ -275,8 +340,8 @@ any other row that no longer fits, so check existing rows before deploying a low
 one tool's description is longer than 1,024 characters, and with it the agent's whole turn
 ([Microsoft's function calling guide](https://learn.microsoft.com/azure/foundry/openai/how-to/function-calling)
 states the limit; it belongs to the API, not to a model version). So publishing checks the text
-the agent gets: the description plus, when there is one, the "Not for" section with its heading
-(28 characters more). A draft may be longer; publishing it answers 422. The number is
+the agent gets: the description with its sections and their headings (`served().description`).
+A draft may be longer; publishing it answers 422, on the last section that is filled. The number is
 `AGENT_DESCRIPTION_MAX` in `app/schemas.py`. Tools published before this check are still
 served as they are: find them with the query under [Database tables](#database-tables).
 
@@ -349,6 +414,99 @@ configured here, not on the web app's registration:
 Then check a token: sign in through the web app, copy its token for this API and decode it
 (for example on https://jwt.ms); the claim must be there. A user who signed in before the
 change gets it with their next token.
+
+### The register
+
+`GET /api/catalog/register` lists every tool and skill the agents get, in the shape of the
+governance template (`app/register.py`), as YAML or JSON:
+
+```yaml
+tools:
+- name: orders_get
+  description: Get one order by its id.
+  use_when:
+  - The user names an order id, such as A-1001.
+  do_not_use_when:
+  - 'Listing or searching orders: ask the assistant instead.'
+  inputs:
+  - 'order_id (string, required): The order id, e.g. A-1001.'
+  output: The order's status, amount and customer.
+  prerequisites: []
+  sensitivity: Internal
+  action_type: READ
+skills:
+- name: order-help
+  description: Answer questions about an order. Use when the user names an order id.
+  tools: [orders_get]
+  sensitivity: Internal
+  action_type: READ
+```
+
+Nobody writes it: it is made from what is published and enabled, so it cannot differ from what
+the agents are served. `inputs` come from the tool's `input_schema`. A skill's entry has its
+description (which says when to use it: the only text an agent matches a request against), its
+tools, and the classification those tools give it; `unclassified_tools` names the linked tools
+that are not in the catalog or have no action type.
+
+## The agents' prompt
+
+The part of an agent's system prompt that is about its tools and skills is not written by hand.
+The agent fetches it:
+
+```
+GET /api/prompts/published?agentId=workspace&skills=client-insights,contacts
+→ {"version": "9c1d0e4b7a2f63e85d10", "agentId": "workspace", "template": "default", "text": "## Your tools\n..."}
+```
+
+and puts `text` after its own fixed prompt (fixed text first keeps the model's prompt cache
+warm). This API writes the text at that moment, from what is published: the tools of the
+catalog, and the conversation's skills (`skills`, in order; without it the agent's default
+skills). So publishing a tool or a skill changes every agent's prompt by itself. `version` is a
+hash of the text and the `ETag`: poll with `If-None-Match` and a 304 says nothing changed.
+
+**What the text should say.** Not the tools' descriptions again: the model gets those with
+every request, and a second copy costs tokens and can contradict the first. The built-in
+template (`app/prompt_default.j2`) says what no single description can: which tools there are,
+the rules for tools that prepare or act, the tools that return sensitive data, and the skills.
+
+**Templates.** The wording is a [Jinja](https://jinja.palletsprojects.com/templates/) template,
+stored per agent with a draft, a published spec and revisions, like a catalog record. Which one
+writes an agent's prompt:
+
+1. the agent's own (`name` = its `agentId`), when published
+2. the one named `default`, when published
+3. the built-in one
+
+What a template may use (`FIELDS` in `app/prompt_render.py`, also in `GET /api/prompts`):
+
+| Name | Holds |
+|---|---|
+| `agent.id` | The agent's id |
+| `tools` | Every tool the agents get. Each: `name`, `group`, `description`, `use_when`, `not_for`, `prerequisites` (lists of lines), `output`, `action_type`, `sensitivity`, `arguments` |
+| `groups` | The tools by group. Each: `name`, `tools` |
+| `by_action_type` | `by_action_type.READ`, `.PREPARE`, `.ACT`: lists of tools |
+| `by_sensitivity` | The tools that name a sensitivity, highest level first. Each: `name`, `tools` |
+| `skills` | The conversation's skills. Each: `name`, `description`, `tools`, `action_type`, `sensitivity` |
+
+```jinja
+{% if by_action_type.ACT %}
+Ask before you call: {{ by_action_type.ACT | map(attribute="name") | join(", ") }}.
+{% endif %}
+```
+
+- The template runs in Jinja's sandbox, and a name it misspells is an error, not an empty
+  place in the prompt. Publishing renders it on what is published now and on an empty catalog,
+  and answers 422 with the line when either fails. `POST /api/prompts/preview` does the same
+  for a draft.
+- The text has at most 30,000 characters. Empty lines at its ends and more than one empty line
+  in a row are removed.
+- If a published template stops rendering later (the catalog changed under it), it is skipped
+  with an error in the log, and the next one in the list above writes the prompt. An agent
+  always gets one.
+
+**What it does not do.** The prompt asks the model to wait for a yes before an ACT tool; it
+cannot make it. Approval before such a tool runs belongs in the agent (for example a
+human-in-the-loop step keyed on the tool's name).
 
 ## Skills
 
@@ -537,17 +695,26 @@ SET search_path = staat;` first, then `sql/schema.sql` in the same session.
 If the app connects as a different user from the one that made the tables, that user needs
 `GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on its tables (`projects`,
 `project_threads`, `catalog_backends`, `catalog_tools`, `catalog_revisions`, `skills`,
-`agent_skill_defaults`), and only `SELECT, INSERT` on `skill_revisions`: a published skill
+`agent_skill_defaults`, `agent_prompts`, `agent_prompt_revisions`), and only `SELECT, INSERT` on
+`skill_revisions`: a published skill
 revision must never change, because conversations pin it. (Connecting as the tables' owner
 skips these limits, so prefer a separate app user.)
 Published tools whose description is longer than the agents' model accepts (they were
 published before that check existed, and break the agent's requests):
 
 ```sql
-SELECT name, length(published->>'description') AS description, length(published->>'not_for') AS not_for
+-- Each section adds its text, its heading, a blank line before and a line break after.
+SELECT name
 FROM catalog_tools
-WHERE length(published->>'description') + coalesce(length(published->>'not_for') + 28, 0) > 1024;
+WHERE length(published->>'description')
+    + coalesce(length(published->>'use_when') + 22, 0)
+    + coalesce(length(published->>'not_for') + 28, 0)
+    + coalesce(length(published->>'prerequisites') + 18, 0)
+    + coalesce(length(published->>'output') + 11, 0) > 1024;
 ```
+
+`agent_prompts` and `agent_prompt_revisions` (the [agents' prompt](#the-agents-prompt)) are new
+tables: on a database that exists already, run `sql/schema.sql` again to create them.
 
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
@@ -610,23 +777,34 @@ To Azure App Service (Linux) as a zip with everything the app needs; App Service
   (see [Database tables](#database-tables)). Optionally set `catalog.allowed_hosts` there to
   restrict the hosts a catalog backend may point at; unset, any host may be published.
 
-**Each deploy**, one of two zips:
+**Each deploy** (`az login` first):
 
 ```bash
-# Full: our code and all packages. The first time, and whenever uv.lock changed.
-uv run scripts/build_zip.py full
-az webapp deploy -g <resource-group> -n <app-name> --type zip \
-  --src-path dist/agent-workspace-api-full.zip --clean true
-
-# App only: our code. The packages already on the server stay.
-uv run scripts/build_zip.py app
-az webapp deploy -g <resource-group> -n <app-name> --type zip \
-  --src-path dist/agent-workspace-api-app.zip --clean false
+uv run scripts/deploy_azure.py -g <resource-group> -n <app-name>
 ```
 
-`--clean true` empties the app folder first; `--clean false` overwrites only the files in the
-zip. So an app-only deploy does not remove a file you deleted or renamed in the repo; the next
-full deploy does. Both restart the app. The full zip is about 30 MB, the app zip a few KB.
+The script builds the zip and deploys it. It picks the zip by itself:
+
+- **full** (about 35 MB): our code and all packages. The first deploy, and whenever the production
+  packages in `uv.lock` or the Python version changed. It empties the app folder first.
+- **app** (about 0.1 MB): our code only, over the packages of the last full deploy. Every other
+  deploy, so a code change is deployed in seconds.
+
+`--dry-run` shows which one it would be. `--kind full` or `--kind app` decides it for you:
+
+- An app deploy does not remove a file you deleted or renamed in the repo; `--kind full` does.
+- Which packages the App Service has is recorded in `dist/deployed.json`, on your machine only.
+  Use `--kind full` when somebody else deployed other packages since your last full deploy.
+
+By hand, the script does this:
+
+```bash
+uv run scripts/build_zip.py full   # or: app
+az webapp deploy -g <resource-group> -n <app-name> --type zip --restart true \
+  --src-path dist/agent-workspace-api-full.zip --clean true
+az webapp deploy -g <resource-group> -n <app-name> --type zip --restart true \
+  --src-path dist/agent-workspace-api-app.zip --clean false
+```
 
 `Dockerfile` builds an image instead (`fastapi run` on port 8000, non-root user), in case you
 move to containers; it is not built or tested here.

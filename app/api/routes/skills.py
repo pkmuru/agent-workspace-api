@@ -288,6 +288,22 @@ async def published_items(session: AsyncSession) -> list[PublishedSkill]:
     return items
 
 
+async def published_bundles(session: AsyncSession, names: list[str] | None = None) -> list[SkillSpec]:
+    """The published skills as they are published, by name: all of them, or only the named ones.
+    A bundle that no longer fits SkillSpec is left out. For the register and the agents' prompt,
+    which need each skill's tools; the agents' feed (published_items) does not load the bundles."""
+    query = select(SkillRevision.bundle).join(Skill, PUBLISHED_REVISION).order_by(Skill.name)
+    if names is not None:
+        query = query.where(Skill.name.in_(names))
+    bundles = []
+    for bundle in await session.scalars(query):
+        try:
+            bundles.append(SkillSpec.model_validate(bundle))
+        except ValidationError:
+            continue
+    return bundles
+
+
 async def default_skills(
     session: AsyncSession, agent_id: str | None, items: list[PublishedSkill]
 ) -> list[str]:

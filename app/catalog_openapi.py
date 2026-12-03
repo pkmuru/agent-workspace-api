@@ -151,6 +151,8 @@ def to_tool(text: str, endpoint: str, backend: str) -> OpenApiTool:
         "description": "\n\n".join(t.strip() for t in (route.summary, route.description) if t and t.strip())
         or endpoint,
         "annotations": {**ANNOTATIONS.get(route.method, {}), "openWorldHint": False},
+        # A GET only reads. What any other method does, the author has to say: publishing asks.
+        "action_type": "READ" if route.method == "GET" else None,
         "input_schema": schema,
         "backend": backend,
         "method": route.method,

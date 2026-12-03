@@ -73,6 +73,8 @@ class CatalogSettings(BaseModel):
     # Lowercase, as urllib reports a URL's host. Empty: any host.
     allowed_hosts: list[Annotated[str, Field(min_length=1), AfterValidator(str.lower)]]
     admin_users: list[Gpn]
+    # Lowest first: the order decides which of two labels is the higher one.
+    sensitivity_levels: list[Annotated[str, Field(min_length=1, max_length=64)]]
 
 
 class UserClaimsSettings(BaseModel):

@@ -145,3 +145,34 @@ CREATE TABLE IF NOT EXISTS agent_skill_defaults (
     CONSTRAINT pk_agent_skill_defaults PRIMARY KEY (agent_id),
     CONSTRAINT ck_agent_skill_defaults_skills CHECK (jsonb_typeof(skills) = 'array')
 );
+
+-- The agents' prompt (app/api/routes/prompts.py): the template from which the API writes the
+-- part of an agent's system prompt that is about its tools and skills. One row per agent;
+-- `name` is the id the agent sends as ?agentId=, or 'default' for the agents without a row of
+-- their own. `draft` and `published` hold a PromptSpec (app/schemas.py) as JSON, as in the
+-- catalog tables above; so do the `_by` and `_name` columns.
+CREATE TABLE IF NOT EXISTS agent_prompts (
+    name               varchar(128) NOT NULL,
+    draft              jsonb        NOT NULL,
+    published          jsonb,
+    updated_by         varchar(100) NOT NULL,
+    updated_by_name    varchar(256) NOT NULL,
+    updated_at         timestamptz  NOT NULL DEFAULT now(),
+    published_by       varchar(100),
+    published_by_name  varchar(256),
+    published_at       timestamptz,
+    CONSTRAINT pk_agent_prompts PRIMARY KEY (name)
+);
+
+-- Every published prompt template, numbered 1, 2, ... per agent. Kept when the agent's row is
+-- deleted, so the history stays and a new row of the same name continues the numbering.
+CREATE TABLE IF NOT EXISTS agent_prompt_revisions (
+    name               varchar(128) NOT NULL,
+    version            integer      NOT NULL,
+    spec               jsonb        NOT NULL,
+    published_by       varchar(100) NOT NULL,
+    published_by_name  varchar(256) NOT NULL,
+    published_at       timestamptz  NOT NULL DEFAULT now(),
+    CONSTRAINT pk_agent_prompt_revisions PRIMARY KEY (name, version),
+    CONSTRAINT ck_agent_prompt_revisions_version CHECK (version >= 1)
+);

@@ -26,6 +26,8 @@ dependencies = [
     # Same pin as the MCP server: minor releases remove APIs; upgrade on purpose, run the tests.
     "fastmcp>=4.2,<4.3",
     "pyyaml>=6.0",
+    # The agents' prompt: the template an admin writes, rendered in Jinja's sandbox.
+    "jinja2>=3.1",
 ]
 
 [dependency-groups]

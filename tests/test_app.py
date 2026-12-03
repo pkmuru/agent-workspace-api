@@ -71,6 +71,10 @@ def test_api_docs_describe_the_routes(anonymous):
         "/api/projects/{project_id}",
         "/api/threads/{thread_id}/project",
         "/api/catalog/access",
+        "/api/catalog/options",
+        "/api/catalog/classification",
+        "/api/catalog/register",
+        "/api/catalog/tools/check",
         "/api/catalog/backends",
         "/api/catalog/tools",
         "/api/catalog/backends/{name}",
@@ -94,16 +98,25 @@ def test_api_docs_describe_the_routes(anonymous):
         "/api/skills/{name}/revisions",
         "/api/skills/{name}/revisions/{version}",
         "/api/skills/{name}/revisions/{version}/restore",
+        "/api/prompts",
+        "/api/prompts/preview",
+        "/api/prompts/published",
+        "/api/prompts/{name}",
+        "/api/prompts/{name}/publish",
+        "/api/prompts/{name}/unpublish",
+        "/api/prompts/{name}/revisions",
+        "/api/prompts/{name}/revisions/{version}/restore",
     }
     assert paths["/api/people"]["get"]["security"] == [{"HTTPBearer": []}]
     # The routes for the MCP server and the agents check the bearer token too, outside the
     # router-wide sign-in.
     assert paths["/api/catalog/published"]["get"]["security"] == [{"HTTPBearer": []}]
     assert paths["/api/skills/published"]["get"]["security"] == [{"HTTPBearer": []}]
+    assert paths["/api/prompts/published"]["get"]["security"] == [{"HTTPBearer": []}]
     assert paths["/api/skills/{name}/revisions/{version}"]["get"]["security"] == [{"HTTPBearer": []}]
     # The specs are in the docs: they are the contracts with the MCP server and the agents.
     schemas = anonymous.get("/openapi.json").json()["components"]["schemas"]
-    assert {"BackendSpec", "ToolSpec", "PublishedCatalog"} <= set(schemas)
+    assert {"BackendSpec", "ToolSpec", "ServedTool", "PublishedCatalog"} <= set(schemas)
     assert {"SkillSpec", "PublishedSkills", "SkillRevisionOut"} <= set(schemas)
     assert "security" not in paths["/healthz"]["get"]
 

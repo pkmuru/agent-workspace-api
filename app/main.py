@@ -13,7 +13,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.deps import get_current_user
-from app.api.routes import catalog, health, people, projects, skills
+from app.api.routes import catalog, health, people, projects, prompts, skills
 from app.core.config import settings
 from app.core.db import engine
 
@@ -73,11 +73,13 @@ async def invalid_request(request: Request, exc: RequestValidationError) -> JSON
 app.include_router(health.router)
 app.include_router(catalog.published_router, prefix="/api")
 app.include_router(skills.published_router, prefix="/api")
+app.include_router(prompts.published_router, prefix="/api")
 api = APIRouter(prefix="/api", dependencies=[Depends(get_current_user)])
 api.include_router(people.router)
 api.include_router(projects.router)
 api.include_router(catalog.router)
 api.include_router(skills.router)
+api.include_router(prompts.router)
 app.include_router(api)
 
 # API docs at /docs (Scalar), with the token field ready to fill in. Off: the AI chat ("Agent")
