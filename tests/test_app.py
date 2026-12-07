@@ -106,6 +106,9 @@ def test_api_docs_describe_the_routes(anonymous):
         "/api/prompts/{name}/unpublish",
         "/api/prompts/{name}/revisions",
         "/api/prompts/{name}/revisions/{version}/restore",
+        "/api/files/presentations",
+        "/api/files/workbooks",
+        "/api/files/{file_id}",
     }
     assert paths["/api/people"]["get"]["security"] == [{"HTTPBearer": []}]
     # The routes for the MCP server and the agents check the bearer token too, outside the

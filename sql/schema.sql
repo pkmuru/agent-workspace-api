@@ -176,3 +176,24 @@ CREATE TABLE IF NOT EXISTS agent_prompt_revisions (
     CONSTRAINT pk_agent_prompt_revisions PRIMARY KEY (name, version),
     CONSTRAINT ck_agent_prompt_revisions_version CHECK (version >= 1)
 );
+
+-- Files made for a user, such as a PowerPoint deck an agent asked for (app/api/routes/files.py).
+-- The tool that asks calls this API as the user (on-behalf-of), so `owner` is that user's Entra
+-- object id, and only that user can download them. A file is kept until `expires_at`
+-- (files.retention_days in config.yaml); a user's expired files are deleted when the next one is
+-- made for that user. The bytes are not here: Azure Blob Storage keeps them, under the file's id
+-- (app/core/storage.py).
+CREATE TABLE IF NOT EXISTS generated_files (
+    id          uuid          NOT NULL DEFAULT gen_random_uuid(),
+    owner       varchar(100)  NOT NULL,
+    name        varchar(200)  NOT NULL,
+    mime        varchar(100)  NOT NULL,
+    size        integer       NOT NULL,
+    created_at  timestamptz   NOT NULL DEFAULT now(),
+    expires_at  timestamptz   NOT NULL,
+    CONSTRAINT pk_generated_files PRIMARY KEY (id),
+    CONSTRAINT ck_generated_files_name_not_empty CHECK (length(name) >= 1),
+    CONSTRAINT ck_generated_files_size CHECK (size >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS ix_generated_files_owner_expires_at ON generated_files (owner, expires_at);

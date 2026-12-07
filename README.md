@@ -77,6 +77,8 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `cors_origins` | List of the web app's origins |
 | `DATABASE_PASSWORD` | Credential: environment variable (or `.env`) only |
 | `ENTRA_CLIENT_SECRET` | Credential, optional: only to [call another API for the user](#calling-another-api-for-the-user-on-behalf-of) |
+| `files.retention_days`, `files.container` | How long a file made for a user is kept (30 days), and the blob container with its bytes (`generated-files`) |
+| `AZURE_STORAGE_CONNECTION_STRING` | Credential, optional: the storage account with the files' bytes; without it only `/api/files` answers 503. See [PowerPoint decks](#powerpoint-decks) |
 
 ## Routes
 
@@ -132,6 +134,9 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `GET /api/prompts/{name}/revisions`, `POST /api/prompts/{name}/revisions/{version}/restore` | As for the catalog; restore is **Admin** |
 | `POST /api/prompts/preview` `{template, agentId, skills}` | **Admin.** `{text, length, limit, problems}`: the template rendered on what is published now. Nothing is stored |
 | `GET /api/prompts/published?agentId=&skills=` | Any valid token for this API, also an **agent's** app-only token. `{version, agentId, template, text}`: the part of the agent's system prompt about its tools and skills, written now. `skills`: the conversation's skills (`a,b`; empty for none); without it the agent's defaults. `ETag`; 304 to a matching `If-None-Match` |
+| `POST /api/files/presentations` | A deck spec (`app/presentation.py`): title, subtitle, `fileName` and the slides. Makes a PowerPoint deck on the template and keeps it for the caller for `files.retention_days`; answers 201 `{file, warnings, ui}`, where `ui` is the web app's file card. 422 says what in the spec to change. The catalog tool `documents_create_presentation` calls it as the user (on-behalf-of); see [PowerPoint decks](#powerpoint-decks) |
+| `POST /api/files/workbooks` | A workbook spec (`app/workbook.py`): title, `fileName` and the sheets, each with typed columns and rows. Makes an Excel workbook and keeps it for the caller, as above. The catalog tool `documents_create_workbook` calls it; see [Excel workbooks](#excel-workbooks) |
+| `GET /api/files/{id}` | The caller's file, as a download (`Content-Disposition: attachment`, `Cache-Control: private, no-store`). 404 when it is someone else's, has expired or never existed |
 | `GET /healthz` | The process is up (liveness probe, no sign-in) |
 | `GET /readyz` | The database answers, else 503 (readiness probe, no sign-in) |
 | `GET /docs`, `GET /openapi.json` | API docs (Scalar) and the OpenAPI description they show (no sign-in) |
@@ -148,7 +153,7 @@ app/core/db.py           the database engine, and one session per request
 app/core/security.py     reads and checks Entra access tokens
 app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep, CatalogAdminDep, get_catalog_reader
 app/api/helpers.py       error answers (404, 422 with problems) and the version and ETag of a polled feed
-app/api/routes/          health.py, people.py, projects.py, catalog.py, skills.py, prompts.py
+app/api/routes/          health.py, people.py, projects.py, catalog.py, skills.py, prompts.py, files.py
 app/models.py            the tables' columns (SQLAlchemy)
 app/schemas.py           request and response bodies (Pydantic, camelCase JSON), the catalog specs, SkillSpec
 app/catalog_openapi.py   import from OpenAPI: one endpoint of a spec as a catalog tool
@@ -156,8 +161,14 @@ app/register.py          the register: published tools and skills in the governa
 app/prompt_render.py     the agents' prompt: a template rendered on the published tools and skills
 app/prompt_default.j2    the built-in prompt template
 app/directory.py         the fake people directory
+app/presentation.py      the deck spec and the PowerPoint builder (python-pptx)
+app/workbook.py          the workbook spec and the Excel builder (XlsxWriter)
+app/templates/presentation.pptx   the corporate PowerPoint template (optional, see PowerPoint decks)
 sql/schema.sql           creates the tables
 sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
+sql/seed_catalog_documents.sql   inserts the records for Office files (the backend workspace,
+                         the tools documents_create_presentation and documents_create_workbook);
+                         see its header
 config.yaml, config.<env>.yaml   settings, no passwords
 scripts/                 build_zip.py builds the zip for Azure App Service, deploy_azure.py
                          deploys it; startup.sh starts it there
@@ -202,10 +213,79 @@ tests/                   tests/data/catalog.example.json: the catalog contract, 
 | Incoming tokens | PyJWT + FastAPI's `HTTPBearer` | Microsoft's guidance for Python web APIs is to validate the token in the API; PyJWT is what FastAPI's docs use (python-jose is unmaintained) |
 | Tokens for other APIs | MSAL Python (`msal`) | Microsoft's official library for the on-behalf-of flow |
 | Import from OpenAPI | FastMCP's OpenAPI parser (`fastmcp`), PyYAML | The parser behind `FastMCP.from_openapi`, which the MCP server already uses (same pin): it resolves `$ref`s and flattens parameters and body into one argument schema. There is no lean library for that part; validators (openapi-spec-validator) and models (openapi-pydantic) would leave it to our own code |
+| PowerPoint decks | python-pptx | The reference library for writing .pptx in Python: layouts, placeholders, native tables and charts |
+| Excel workbooks | XlsxWriter | Writes new .xlsx files with tables, number formats and formulas, and nothing else (it cannot read one), which is all we need. python-pptx needs it too, for its charts' data |
+| File storage | azure-storage-blob (async, with aiohttp) | Microsoft's client library for Blob Storage; its async client fits the async routes |
 | Catalog checks | jmespath, jsonschema | The reference Python libraries for JMESPath and JSON Schema; only used to check a tool before it is published |
 | API docs | scalar-fastapi | Scalar's own package; the page script's version is pinned |
 | Tooling | uv, Ruff, ty, pytest | uv, Ruff and pytest are the current standards. ty (from Astral, like uv and Ruff) is chosen for speed; it is beta, so `uv.lock` pins it |
 | Test database | pixeltable-pgserver | A real PostgreSQL without Docker or a system install (testcontainers needs Docker, pytest-postgresql an installed PostgreSQL) |
+
+## PowerPoint decks
+
+An agent makes a deck with the catalog tool `documents_create_presentation`
+(`sql/seed_catalog_documents.sql`), which the MCP server serves like any catalog tool: it sends the
+agent's arguments to `POST /api/files/presentations` as the user. This API builds the .pptx and
+keeps it, and the web app shows its file card and downloads it with the user's own token
+(`GET /api/files/{id}`). The file never goes through the agent or the MCP server.
+
+- **The agent writes, the template formats.** The agent writes what the slides say: each slide
+  is a layout (`section`, `bullets`, `two_column`, `table`, `chart`, `closing`) with its
+  content. `app/presentation.py` fills the template's layouts in, so the agent never sets a
+  font, a colour or a position. Tables and charts are native, so they stay editable.
+- **Too much is split, not shrunk.** More than 6 bullets (or about 600 characters of them) or
+  12 table rows continue on a "(cont.)" slide, and `warnings` says so for the agent to tell the
+  user. PowerPoint shrinks text to fit only once someone edits it, so the split is what keeps a
+  slide readable. A two-column side holds at most 6 bullets.
+- **The template.** Save the corporate master as `app/templates/presentation.pptx` (until then,
+  python-pptx's plain template is used). Its sample slides are dropped. Its layouts must keep
+  PowerPoint's default names: Title Slide, Section Header, Title and Content, and Comparison
+  (or Two Content).
+- **Two schemas, one test.** The record's `input_schema` is what the agent fills in: every field
+  required, the optional ones null, and no string length limits, as OpenAI's strict function
+  calling needs. The API's models add the limits an API needs. `tests/test_seed_catalog.py`
+  checks that `tests/data/presentation.example.json`, valid for the record, is accepted here.
+  Change both together.
+- **Where the files are.** The table `generated_files` keeps each file's owner, name and expiry;
+  Azure Blob Storage keeps its bytes, in the container `files.container`, as a blob named after
+  the file's id (`app/core/storage.py`, Microsoft's `azure-storage-blob` with its async client).
+  Only this API touches the container: the web app downloads through `GET /api/files/{id}`,
+  which checks the owner first, so the container stays private. A storage error answers 503 and
+  keeps nothing: the blob is stored before the row is committed.
+- **The storage account.** Set `AZURE_STORAGE_CONNECTION_STRING` (`.env` locally, an app setting in
+  Azure) and create the container once:
+  `az storage container create --name generated-files --connection-string "<connection string>"`.
+  Add a lifecycle management rule that deletes blobs a day after `files.retention_days`
+  (31 days): the API deletes a user's expired blobs when it makes their next file, and the rule
+  catches the rest. Locally, the [Azurite](https://learn.microsoft.com/azure/storage/common/storage-use-azurite)
+  emulator with `UseDevelopmentStorage=true` works the same. A connection string holds the
+  account key: if the account refuses key access (a common policy), the API needs its managed
+  identity with the role Storage Blob Data Contributor instead, which Microsoft recommends.
+- **Setup.** Run `sql/seed_catalog_documents.sql` (after `sql/schema.sql`). In its backend
+  `workspace`, set `base_url` to this API and the scope to its client id, then give the MCP
+  server's app registration the delegated permission `access_as_user` on this API, with admin
+  consent. The skill that tells the agent how to write a good deck is in agent-workspace-ui
+  (`docs/skills/office-presentations/`).
+
+## Excel workbooks
+
+The catalog tool `documents_create_workbook` (same seed file) sends the agent's arguments to
+`POST /api/files/workbooks`; the rest is as for decks: this API builds the .xlsx, keeps it in
+Blob Storage and the web app downloads it from the file card.
+
+- **The agent writes the data, the builder formats it.** Each column has a type (`text`,
+  `integer`, `number`, `percent`, `date`). `app/workbook.py` makes each sheet an Excel table
+  (filter buttons, banded rows) with its header row in view, gives each column its number
+  format (dates in the reader's regional format) and a width by its content, and can add a
+  totals row that sums the number columns with formulas.
+- **No formula from the agent, ever.** Every value is written as what its column says it is:
+  text that starts with `=` stays text, so text from a conversation cannot run in Excel.
+- **Checked, not guessed.** A value that does not fit its column ("1,250" in a number column, a
+  date not written as YYYY-MM-DD) is a 422 that names the row and column, for the agent to fix.
+  Sheet names Excel refuses are changed, with a warning.
+- **Limits.** 10 sheets, 30 columns, 500 rows a sheet: what an agent can write in one call. For
+  more, the data belongs in a download from the system that has it.
+- **Two schemas, one test**, as for decks: `tests/data/workbook.example.json`.
 
 ## The tool catalog
 
@@ -695,7 +775,7 @@ SET search_path = staat;` first, then `sql/schema.sql` in the same session.
 If the app connects as a different user from the one that made the tables, that user needs
 `GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on its tables (`projects`,
 `project_threads`, `catalog_backends`, `catalog_tools`, `catalog_revisions`, `skills`,
-`agent_skill_defaults`, `agent_prompts`, `agent_prompt_revisions`), and only `SELECT, INSERT` on
+`agent_skill_defaults`, `agent_prompts`, `agent_prompt_revisions`, `generated_files`), and only `SELECT, INSERT` on
 `skill_revisions`: a published skill
 revision must never change, because conversations pin it. (Connecting as the tables' owner
 skips these limits, so prefer a separate app user.)
@@ -713,8 +793,11 @@ WHERE length(published->>'description')
     + coalesce(length(published->>'output') + 11, 0) > 1024;
 ```
 
-`agent_prompts` and `agent_prompt_revisions` (the [agents' prompt](#the-agents-prompt)) are new
-tables: on a database that exists already, run `sql/schema.sql` again to create them.
+`agent_prompts` and `agent_prompt_revisions` (the [agents' prompt](#the-agents-prompt)) and
+`generated_files` (`/api/files`) are new tables: on a database that exists already, run
+`sql/schema.sql` again to create them. A `generated_files` made by an earlier version of the file
+has a `content` column, which the API no longer fills: drop that table first
+(`DROP TABLE generated_files;`), then run the file.
 
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
@@ -769,7 +852,8 @@ To Azure App Service (Linux) as a zip with everything the app needs; App Service
 - Runtime stack: **Python 3.12** (the packages in the zip are built for it).
 - Startup Command (Configuration > General settings): `sh startup.sh`
 - App settings: `SCM_DO_BUILD_DURING_DEPLOYMENT=false` (the zip is ready to run), `APP_ENV=prod`,
-  `DATABASE_PASSWORD=...` (and `ENTRA_CLIENT_SECRET=...` once the API calls other APIs).
+  `DATABASE_PASSWORD=...`, `AZURE_STORAGE_CONNECTION_STRING=...` (the files made for users) and
+  `ENTRA_CLIENT_SECRET=...` once the API calls other APIs.
   Optional: `WEB_CONCURRENCY=2` runs two worker processes instead of one (uvicorn reads it); a
   common start is one or two per CPU core of the App Service plan.
 - Health check path: `/healthz`.

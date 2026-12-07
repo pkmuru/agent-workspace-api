@@ -28,6 +28,9 @@ dependencies = [
     "pyyaml>=6.0",
     # The agents' prompt: the template an admin writes, rendered in Jinja's sandbox.
     "jinja2>=3.1",
+    "python-pptx>=1.0.2",
+    "azure-storage-blob[aio]>=12.31.1",
+    "xlsxwriter>=3.3.5",
 ]
 
 [dependency-groups]

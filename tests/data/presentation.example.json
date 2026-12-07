@@ -1,0 +1,141 @@
+{
+  "title": "Q3 client review",
+  "subtitle": "Wealth Management Switzerland",
+  "file_name": "Q3 review",
+  "slides": [
+    {
+      "layout": "section",
+      "title": "Where we stand",
+      "bullets": null,
+      "left": null,
+      "right": null,
+      "table": null,
+      "chart": null,
+      "notes": null
+    },
+    {
+      "layout": "bullets",
+      "title": "Net new money grew in every region",
+      "bullets": [
+        {
+          "text": "Zurich led with CHF 1.2 bn",
+          "level": 0
+        },
+        {
+          "text": "Mostly from two mandates",
+          "level": 1
+        }
+      ],
+      "left": null,
+      "right": null,
+      "table": null,
+      "chart": null,
+      "notes": "Source: the Q3 dashboard in this conversation."
+    },
+    {
+      "layout": "two_column",
+      "title": "Advisory mandates beat discretionary",
+      "bullets": null,
+      "left": {
+        "heading": "Advisory",
+        "bullets": [
+          {
+            "text": "Up 14%",
+            "level": 0
+          },
+          {
+            "text": "Lower churn",
+            "level": 0
+          }
+        ]
+      },
+      "right": {
+        "heading": null,
+        "bullets": [
+          {
+            "text": "Up 3%",
+            "level": 0
+          }
+        ]
+      },
+      "table": null,
+      "chart": null,
+      "notes": null
+    },
+    {
+      "layout": "table",
+      "title": "Three regions above plan",
+      "bullets": null,
+      "left": null,
+      "right": null,
+      "table": {
+        "columns": [
+          "Region",
+          "NNM (CHF m)"
+        ],
+        "rows": [
+          [
+            "Zurich",
+            1250
+          ],
+          [
+            "Geneva",
+            830.5
+          ],
+          [
+            "Basel",
+            410
+          ]
+        ]
+      },
+      "chart": null,
+      "notes": null
+    },
+    {
+      "layout": "chart",
+      "title": "Growth sped up after Q1",
+      "bullets": null,
+      "left": null,
+      "right": null,
+      "table": null,
+      "chart": {
+        "kind": "bar",
+        "categories": [
+          "Q1",
+          "Q2",
+          "Q3"
+        ],
+        "series": [
+          {
+            "name": "NNM (CHF m)",
+            "values": [
+              900,
+              1400,
+              2490.5
+            ]
+          }
+        ]
+      },
+      "notes": null
+    },
+    {
+      "layout": "closing",
+      "title": "Next steps",
+      "bullets": [
+        {
+          "text": "Review the Basel pipeline",
+          "level": 0
+        },
+        {
+          "text": "Share the deck with the desk",
+          "level": 0
+        }
+      ],
+      "left": null,
+      "right": null,
+      "table": null,
+      "chart": null,
+      "notes": null
+    }
+  ]
+}
