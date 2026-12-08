@@ -13,7 +13,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.deps import get_current_user
-from app.api.routes import catalog, health, people, projects, prompts, skills
+from app.api.routes import catalog, files, health, people, projects, prompts, skills
+from app.core import storage
 from app.core.config import settings
 from app.core.db import engine
 
@@ -28,6 +29,7 @@ SCALAR_JS_URL = "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.84.0"
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     yield
     await engine.dispose()  # on shutdown: close the database connections
+    await storage.close()  # and the storage account's
 
 
 # Swagger UI and ReDoc are switched off; /docs is Scalar (below).
@@ -80,6 +82,7 @@ api.include_router(projects.router)
 api.include_router(catalog.router)
 api.include_router(skills.router)
 api.include_router(prompts.router)
+api.include_router(files.router)
 app.include_router(api)
 
 # API docs at /docs (Scalar), with the token field ready to fill in. Off: the AI chat ("Agent")

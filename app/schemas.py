@@ -71,6 +71,35 @@ class ProjectList(ApiModel):
     items: list[ProjectOut]
 
 
+class FileFacts(ApiModel):
+    name: str = Field(description="The name it downloads under, with its extension.")
+    size: int = Field(description="In bytes.")
+    summary: str = Field(description='What it holds, e.g. "7 slides" or "2 sheets, 40 rows".')
+
+
+class FileCard(ApiModel):
+    """The file card of the chat (agent-workspace-ui: FileBlockSchema in blockSchema.ts). The
+    user downloads the file from it, with GET /api/files/{id}."""
+
+    type: Literal["file"] = "file"
+    id: UUID
+    name: str
+    mime: str
+    size: int = Field(description="In bytes.")
+    summary: str = Field(description='E.g. "7 slides" or "2 sheets, 40 rows".')
+
+
+class CreatedFile(ApiModel):
+    """A file made for the caller (POST /api/files/presentations or /workbooks), which they can
+    now download. The catalog tool hands it to the agent as it is."""
+
+    file: FileFacts
+    warnings: list[str] = Field(
+        description="What was changed to make the content fit, e.g. a slide continued on another."
+    )
+    ui: FileCard = Field(description="The card the chat shows the file with.")
+
+
 # ---- The tool catalog -----------------------------------------------------------------------
 #
 # BackendSpec and ServedTool are the contract with the MCP server (staat-mcp), which fetches them

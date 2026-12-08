@@ -151,3 +151,18 @@ class AgentSkillDefaults(Base):
     updated_by: Mapped[str]
     updated_by_name: Mapped[str]
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class GeneratedFile(Base):
+    """A file made for a user (a deck an agent's tool built). `owner` is the user's Entra object
+    id; only that user downloads it, until `expires_at`."""
+
+    __tablename__ = "generated_files"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, server_default=FetchedValue())
+    owner: Mapped[str]
+    name: Mapped[str]
+    mime: Mapped[str]
+    size: Mapped[int]  # the bytes are in Azure Blob Storage, under the id (app/core/storage.py)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=FetchedValue())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

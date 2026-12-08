@@ -1,4 +1,5 @@
-"""Dependencies shared by the routes: the database session, the signed-in user, the catalog admin."""
+"""Dependencies shared by the routes: the database session, the signed-in user, the catalog admin,
+the file store."""
 
 from typing import Annotated, Any
 
@@ -7,11 +8,26 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import storage
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.security import CurrentUser, read_access_token
+from app.core.storage import FileStore
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+
+
+def get_file_store() -> FileStore:
+    """Where the files' bytes are kept; 503 when no storage account is configured."""
+    if storage.file_store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="File storage is not configured on this server.",
+        )
+    return storage.file_store
+
+
+FileStoreDep = Annotated[FileStore, Depends(get_file_store)]
 
 # Reads the `Authorization: Bearer <token>` header (401 when it is missing). It also tells the
 # API docs (/docs) that these routes take a bearer token.

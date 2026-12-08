@@ -83,6 +83,19 @@ class UserClaimsSettings(BaseModel):
     gpn: NonEmpty
 
 
+class FilesSettings(BaseModel):
+    """Files made for a user (/api/files). Every key has a default, so the section may be left out."""
+
+    model_config = NO_UNKNOWN_KEYS
+
+    retention_days: int = Field(default=30, ge=1, le=365)
+    # Azure's rule for a container name: 3 to 63 lowercase letters, digits and single hyphens,
+    # starting and ending with a letter or digit.
+    container: str = Field(
+        default="generated-files", min_length=3, max_length=63, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$"
+    )
+
+
 class Settings(BaseSettings):
     """config.yaml, with config.<APP_ENV>.yaml on top."""
 
@@ -95,6 +108,7 @@ class Settings(BaseSettings):
     database: DatabaseSettings
     catalog: CatalogSettings
     user_claims: UserClaimsSettings
+    files: FilesSettings = FilesSettings()
     cors_origins: list[NonEmpty]
 
     @classmethod
@@ -114,6 +128,11 @@ class Settings(BaseSettings):
         return (YamlConfigSettingsSource(settings_cls, deep_merge=True),)
 
 
+def blank_is_none(value: Any) -> Any:
+    """An empty environment variable is one that is not set."""
+    return None if isinstance(value, str) and not value.strip() else value
+
+
 class Credentials(BaseSettings):
     """Environment variables (locally: .env; in Azure: app settings). Never in a YAML file."""
 
@@ -123,6 +142,9 @@ class Credentials(BaseSettings):
     database_password: SecretStr
     # Only needed to call other APIs for the user (on-behalf-of); see app/core/security.py.
     entra_client_secret: SecretStr | None = None
+    # The storage account that keeps the files made for users (app/core/storage.py). Without it
+    # (or empty), the file routes answer 503 and everything else works.
+    azure_storage_connection_string: Annotated[SecretStr | None, BeforeValidator(blank_is_none)] = None
 
 
 # A missing, empty or misspelt value stops the start, with a message that names it.

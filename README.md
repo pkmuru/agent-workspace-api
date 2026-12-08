@@ -237,10 +237,16 @@ keeps it, and the web app shows its file card and downloads it with the user's o
   12 table rows continue on a "(cont.)" slide, and `warnings` says so for the agent to tell the
   user. PowerPoint shrinks text to fit only once someone edits it, so the split is what keeps a
   slide readable. A two-column side holds at most 6 bullets.
-- **The template.** Save the corporate master as `app/templates/presentation.pptx` (until then,
-  python-pptx's plain template is used). Its sample slides are dropped. Its layouts must keep
-  PowerPoint's default names: Title Slide, Section Header, Title and Content, and Comparison
-  (or Two Content).
+- **The template.** `app/templates/presentation.pptx` is a neutral default: 16:9, a navy and
+  blue theme whose chart colours were checked for colour-blind readers, Segoe UI, a dark title
+  slide, coloured section slides, slide numbers and a fade between slides. Replace it with the
+  corporate master (or change it in PowerPoint's Slide Master view): its sample slides are
+  dropped, and its layouts must keep PowerPoint's default names: Title Slide, Section Header,
+  Title and Content, and Comparison (or Two Content).
+- **Charts and tables follow the theme.** Charts take the theme's colours, one per series, and
+  show their values on the marks instead of an axis (unless there are too many); a pie names
+  each slice with its share. Tables use the theme's table style, with larger text when they
+  have few rows.
 - **Two schemas, one test.** The record's `input_schema` is what the agent fills in: every field
   required, the optional ones null, and no string length limits, as OpenAI's strict function
   calling needs. The API's models add the limits an API needs. `tests/test_seed_catalog.py`

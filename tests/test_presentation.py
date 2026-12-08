@@ -12,7 +12,7 @@ from pptx import Presentation
 from pptx.enum.chart import XL_CHART_TYPE
 from pydantic import ValidationError
 
-from app.presentation import Deck, build_presentation
+from app.presentation import TEMPLATE, Deck, build_presentation
 
 # A deck as the agent writes it: the arguments of the catalog tool documents_create_presentation.
 EXAMPLE = Path(__file__).parent / "data" / "presentation.example.json"
@@ -36,12 +36,16 @@ def deck_of(*slides: dict[str, Any], title: str = "Deck") -> dict[str, Any]:
     return {"title": title, "subtitle": None, "file_name": None, "slides": list(slides)}
 
 
-def build(spec: dict[str, Any], template: Path | None = None) -> tuple[Any, list[str]]:
-    """The deck opened again, and the warnings."""
+def build(spec: dict[str, Any], template: Path | None = TEMPLATE) -> tuple[Any, list[str]]:
+    """The deck opened again, and the warnings: on the template the API ships."""
     built = build_presentation(Deck.model_validate(spec), template=template)
     deck = Presentation(BytesIO(built.content))
     assert built.slides == len(deck.slides)
     return deck, built.warnings
+
+
+def font_size(table: Any) -> float:
+    return table.cell(1, 0).text_frame.paragraphs[0].runs[0].font.size.pt
 
 
 def titles(deck: Any) -> list[str]:
@@ -54,6 +58,17 @@ def test_every_layout() -> None:
 
     assert warnings == []
     assert titles(deck) == ["Q3 client review"] + [one["title"] for one in spec["slides"]]
+    # The template's own layouts, found by name, on 16:9.
+    assert [one.slide_layout.name for one in deck.slides] == [
+        "Title Slide",
+        "Section Header",
+        "Title and Content",
+        "Comparison",
+        "Title and Content",
+        "Title and Content",
+        "Title and Content",
+    ]
+    assert round(deck.slide_width / deck.slide_height, 2) == 1.78
     title_slide, _, bullets_slide, two_column, table_slide, chart_slide, _ = deck.slides
     assert title_slide.placeholders[1].text_frame.text == "Wealth Management Switzerland"
     assert bullets_slide.notes_slide.notes_text_frame.text == "Source: the Q3 dashboard in this conversation."
@@ -75,6 +90,12 @@ def test_every_layout() -> None:
     assert chart.chart_type == XL_CHART_TYPE.COLUMN_CLUSTERED
     assert list(chart.plots[0].categories) == ["Q1", "Q2", "Q3"]
     assert list(chart.series[0].values) == [900, 1400, 2490.5]
+    # The slide's title names the chart; one series is one colour; the values are on the bars.
+    assert not chart.has_title
+    assert not chart.plots[0].vary_by_categories
+    assert chart.plots[0].has_data_labels
+    assert chart.plots[0].data_labels.number_format == "#,##0.0"
+    assert not chart.value_axis.visible
 
     # No empty placeholder is left to show "Click to add text" in PowerPoint.
     for number, one in enumerate(deck.slides, start=1):
@@ -116,6 +137,9 @@ def test_too_much_for_one_slide_continues_on_the_next() -> None:
     table = next(shape for shape in second_table.shapes if shape.has_table).table
     assert [cell.text for cell in table.rows[0].cells] == ["Client", "Score"]
     assert len(table.rows) == 1 + 15 - 12
+    # Fewer rows, larger text.
+    first_table = next(shape for shape in deck.slides[3].shapes if shape.has_table).table
+    assert (font_size(first_table), font_size(table)) == (14, 18)
 
 
 def test_long_bullets_continue_too() -> None:
