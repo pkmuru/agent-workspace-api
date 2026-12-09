@@ -67,6 +67,7 @@ def test_api_docs_describe_the_routes(anonymous):
         "/healthz",
         "/readyz",
         "/api/people",
+        "/api/m365-agents",
         "/api/projects",
         "/api/projects/{project_id}",
         "/api/threads/{thread_id}/project",

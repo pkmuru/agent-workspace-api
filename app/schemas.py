@@ -48,6 +48,19 @@ class PersonList(ApiModel):
     items: list[Person]
 
 
+class M365Agent(ApiModel):
+    """A Microsoft 365 (Copilot) agent the user can chat with."""
+
+    id: str = Field(description="Work IQ's agent id; the agent passes it to Work IQ's `ask`.")
+    name: str
+    provider: str | None = Field(default=None, description="Who made the agent, when Work IQ says.")
+    description: str | None = None
+
+
+class M365AgentList(ApiModel):
+    items: list[M365Agent] = Field(description="By name.")
+
+
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 
 

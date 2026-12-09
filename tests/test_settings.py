@@ -31,6 +31,11 @@ catalog:
   sensitivity_levels: [Internal, Confidential]
 user_claims:
   gpn: user_gpn
+m365_agents:
+  proxy_url: ""
+  scopes: []
+  timeout_seconds: 60
+  cache_seconds: 300
 cors_origins:
   - http://localhost:5173
 """

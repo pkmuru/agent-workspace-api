@@ -74,6 +74,9 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `catalog.admin_users` | GPNs of the people who may change, publish and delete catalog entries, **in quotes** (`['12345678', '012323']`): a GPN can start with 0, so an unquoted number stops the start |
 | `catalog.sensitivity_levels` | The data classification labels a tool's `sensitivity` may name, **lowest first**, e.g. `[Public, Internal, Confidential]`. The order decides which of two labels is higher. Empty (the default): no tool can name one |
 | `user_claims.gpn` | Name of the access token claim that holds the user's GPN (`user_gpn`); see [The tool catalog](#the-tool-catalog) |
+| `m365_agents.proxy_url` | workiq-proxy's MCP endpoint (`https://<host>/mcp`) for [Microsoft 365 agents](#microsoft-365-agents). Empty (the default): not set up, `GET /api/m365-agents` answers 503 |
+| `m365_agents.scopes` | Empty (the default): the proxy runs on this API's app registration and gets the user's token unchanged. Set: the token is exchanged for these scopes ([on-behalf-of](#calling-another-api-for-the-user-on-behalf-of)) |
+| `m365_agents.timeout_seconds`, `.cache_seconds` | Longest wait for Work IQ (60); how long each user's list is kept in the process (300; 0: not kept) |
 | `cors_origins` | List of the web app's origins |
 | `DATABASE_PASSWORD` | Credential: environment variable (or `.env`) only |
 | `ENTRA_CLIENT_SECRET` | Credential, optional: only to [call another API for the user](#calling-another-api-for-the-user-on-behalf-of) |
@@ -88,6 +91,7 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | Route | Does |
 |---|---|
 | `GET /api/people?q=&limit=` | `{items: [{id, displayName, email, jobTitle, department, officeLocation, phone}]}` |
+| `GET /api/m365-agents` | `{items: [{id, name, provider, description}]}`: the caller's [Microsoft 365 agents](#microsoft-365-agents), by name. 401 with a claims challenge, 502, 503 (not set up) or 504 (too slow) |
 | `GET /api/projects` | `{items: [{id, name, createdAt, updatedAt, threadIds}]}`: the caller's projects, by name |
 | `POST /api/projects` `{name}` | 201 and the project. Name: 1 to 80 characters (422); the caller already has it, in any case: 409 |
 | `PATCH /api/projects/{id}` `{name}` | Rename. 404 when it is not the caller's |
@@ -592,6 +596,30 @@ published skills**: never put a secret in a skill.
 
 `tests/data/skills.example.json` shows the two answers an agent reads (the feed and one
 revision). The tests check it against the response models; the agent's tests can read it too.
+
+## Microsoft 365 agents
+
+`GET /api/m365-agents` lists the Microsoft 365 (Copilot) agents the user can chat with, for the
+web app's Agents page. They come from Microsoft Work IQ's MCP tool `list_agents`, reached through
+**workiq-proxy**, which takes a user's token for its app registration and exchanges it for a Work
+IQ token. The code is `app/m365_agents.py`; its first lines describe the same.
+
+```
+web app ──user token──▶ this API ──same token (or on-behalf-of, m365_agents.scopes)──▶ workiq-proxy /mcp ──▶ Work IQ
+```
+
+- **This API is an MCP client** of the proxy (FastMCP's `Client`): one connection per request,
+  one `list_agents` call. Work IQ's `agentId` becomes `id`; the chat passes it to the agent,
+  which gives it to Work IQ's `ask`.
+- **Kept per user** for `m365_agents.cache_seconds` in the process, since the list rarely changes
+  and Work IQ is slow. A failure is not kept.
+- **Errors**: Conditional Access while the proxy exchanges the token comes back as the same `401`
+  claims challenge as [on-behalf-of](#calling-another-api-for-the-user-on-behalf-of) (the web app
+  signs in again with those claims). Work IQ's tool refusing (no licence, not enabled) is `502`
+  with Work IQ's message. Too slow: `504`. Anything else: `502`, the reason in the log.
+- **Not verified yet against Work IQ**: the item fields (`agentId`, `name`, `provider`,
+  `description`) follow workiq-mcp-agent's client. Check with workiq-proxy's
+  `scripts/try_proxy.py --call list_agents` and adjust `WorkIQAgent` if they differ.
 
 ## Calling another API for the user (on-behalf-of)
 

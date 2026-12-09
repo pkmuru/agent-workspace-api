@@ -13,7 +13,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.deps import get_current_user
-from app.api.routes import catalog, health, people, projects, prompts, skills
+from app.api.routes import catalog, health, m365_agents, people, projects, prompts, skills
 from app.core.config import settings
 from app.core.db import engine
 
@@ -80,6 +80,7 @@ api.include_router(projects.router)
 api.include_router(catalog.router)
 api.include_router(skills.router)
 api.include_router(prompts.router)
+api.include_router(m365_agents.router)
 app.include_router(api)
 
 # API docs at /docs (Scalar), with the token field ready to fill in. Off: the AI chat ("Agent")

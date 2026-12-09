@@ -83,6 +83,17 @@ class UserClaimsSettings(BaseModel):
     gpn: NonEmpty
 
 
+class M365AgentsSettings(BaseModel):
+    model_config = NO_UNKNOWN_KEYS
+
+    # Empty: not set up; GET /api/m365-agents answers 503.
+    proxy_url: str
+    # Empty: the user's token goes to the proxy unchanged; else exchanged for these (on-behalf-of).
+    scopes: list[NonEmpty]
+    timeout_seconds: Annotated[float, Field(gt=0)]
+    cache_seconds: Annotated[float, Field(ge=0)]
+
+
 class Settings(BaseSettings):
     """config.yaml, with config.<APP_ENV>.yaml on top."""
 
@@ -95,6 +106,7 @@ class Settings(BaseSettings):
     database: DatabaseSettings
     catalog: CatalogSettings
     user_claims: UserClaimsSettings
+    m365_agents: M365AgentsSettings
     cors_origins: list[NonEmpty]
 
     @classmethod
