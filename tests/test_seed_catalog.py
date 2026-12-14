@@ -1,5 +1,5 @@
-"""sql/seed_catalog_staat.sql against a real PostgreSQL: it runs (twice), and what it inserts is
-what the API itself would have stored and published."""
+"""sql/seed_catalog_staat.sql and sql/seed_catalog_hello_app.sql against a real PostgreSQL: they
+run (twice), and what they insert is what the API itself would have stored and published."""
 
 from pathlib import Path
 
@@ -7,19 +7,20 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 
 from app.api.routes.catalog import tool_problems
-from app.schemas import BackendSpec, ToolSpec
+from app.schemas import AppSpec, BackendSpec, ToolSpec
 
 SEED_SQL = Path(__file__).parent.parent / "sql" / "seed_catalog_staat.sql"
+HELLO_APP_SQL = Path(__file__).parent.parent / "sql" / "seed_catalog_hello_app.sql"
 
 BACKENDS = ["assistant", "contacts", "insights"]
 TOOLS = ["assistant_ask", "assistant_chat", "contacts_search", "insights_get"]
 
 
-def run_seed(url: URL) -> int:
+def run_seed(url: URL, script: Path = SEED_SQL) -> int:
     """Runs the script, as you would with psql; returns the number of revisions afterwards."""
     engine = create_engine(url)
     with engine.begin() as connection:
-        connection.exec_driver_sql(SEED_SQL.read_text())
+        connection.exec_driver_sql(script.read_text())
     with engine.connect() as connection:
         revisions = connection.execute(text("SELECT count(*) FROM catalog_revisions")).scalar_one()
     engine.dispose()
@@ -75,3 +76,28 @@ def test_the_seed_can_run_again(api: TestClient, schema_url: URL) -> None:
     history = api.get("/api/catalog/backends/contacts/revisions").json()["items"]
     assert [revision["version"] for revision in history] == [2, 1]
     assert history[0]["spec"]["enabled"] is True
+
+
+def test_the_hello_app_seed_publishes_an_app_and_a_tool_shown_in_it(
+    api: TestClient, schema_url: URL, sign
+) -> None:
+    assert run_seed(schema_url, HELLO_APP_SQL) == 3
+    assert run_seed(schema_url, HELLO_APP_SQL) == 3  # again: nothing changed
+
+    backend, app, tool = (
+        entries(api, "backends")["demo"],
+        entries(api, "apps")["hello"],
+        entries(api, "tools")["hello_greet"],
+    )
+    for item in (backend, app, tool):
+        assert item["state"] == "published", item["name"]
+    assert BackendSpec.model_validate(backend["published"]).model_dump(mode="json") == backend["published"]
+    assert AppSpec.model_validate(app["published"]).model_dump(mode="json") == app["published"]
+    spec = ToolSpec.model_validate(tool["published"])
+    assert spec.model_dump(mode="json") == tool["published"]
+    assert tool_problems(spec) == []
+    assert (spec.backend, spec.app) == ("demo", "hello")
+
+    catalog = api.get("/api/catalog/published", headers={"Authorization": f"Bearer {sign()}"}).json()
+    assert [a["name"] for a in catalog["apps"]] == ["hello"]
+    assert [(t["group"], t["name"], t["app"]) for t in catalog["tools"]] == [("hello", "greet", "hello")]

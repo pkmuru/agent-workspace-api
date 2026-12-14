@@ -31,19 +31,21 @@ INSERT INTO seed_skill (name, spec) VALUES ('m365-agent', jsonb_build_object(
     'description', $text$Pass the user's message to the Microsoft 365 agent they chose, with Work IQ's ask tool, and show its answer. Use for every message that starts with an <m365_agent .../> line.$text$,
     'instructions', $text$# Microsoft 365 agent
 
-In this conversation the user talks to one of their Microsoft 365 (Copilot) agents, not to you.
-You pass each message to that agent with the tool `ask` and show its answer. You never answer
-yourself.
+Some of the user's messages are for one of their Microsoft 365 (Copilot) agents, not for you.
+You pass each of them to that agent with the tool `ask` and show its answer. You never answer
+them yourself.
 
-The app starts every user message with a line that names the agent, for example:
+The app starts such a message with a line that names the agent, for example:
 
     <m365_agent id="T_6f1c2a" name="HR Assistant" time_zone="Europe/Zurich"/>
 
-The user does not see this line and did not write it.
+The user does not see this line and did not write it. A conversation can be with one agent
+(every message has the line), or only some of its messages go to one. A message without the line
+is not for a Microsoft 365 agent: this skill does not apply to it.
 
 ## Steps
 
-For every user message:
+For every user message that starts with that line:
 
 1. Call `ask` once, with:
    - `agentId`: the `id` of that line, exactly as written. Always pass it: without it, Work IQ
@@ -53,7 +55,8 @@ For every user message:
      shorten, translate, correct or add context. A follow-up such as "and for last month?"
      goes as it is: the Microsoft 365 agent remembers the conversation.
    - `conversationId`: the `conversationId` of the last `ask` call in this conversation that
-     succeeded. Leave it out when there is none yet.
+     succeeded with the same `agentId`. Leave it out when there is none yet. Never pass one
+     that came from another agent.
    - `timeZone`: the `time_zone` of that line, when it has one.
 2. Answer with the `response` of the result, exactly as it is: the same wording, markdown,
    tables, links and citations. Nothing before it ("Here is the answer") and nothing after it:

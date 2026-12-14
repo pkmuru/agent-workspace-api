@@ -594,6 +594,75 @@ def test_a_backend_in_use_cannot_be_deleted_or_unpublished(api):
     assert api.delete("/api/catalog/backends/orders", headers=ADMIN).status_code == 204
 
 
+APP = {"name": "order_card", "title": "Order", "html_url": "https://apps.example.com/order_card/index.html"}
+
+
+def test_an_app_is_a_record_like_the_others(api):
+    saved = save(api, "apps", "order_card", APP | {"title": "  Order  "})
+    assert saved["draft"] == APP | {"title": "Order", "description": "", "enabled": True}
+    assert saved["state"] == "draft"
+    assert saved["agentDescription"] is None
+    assert [item["name"] for item in api.get("/api/catalog/apps").json()["items"]] == ["order_card"]
+
+    # A draft's fields are checked on save; the host on publish.
+    for wrong in ({"title": ""}, {"html_url": "/order_card/index.html"}, {"csp": {}}):
+        assert put(api, "apps", "order_card", APP | wrong).status_code == 422
+    assert put(api, "apps", "other", APP).status_code == 422  # the path names another app
+    save(api, "apps", "order_card", APP | {"html_url": "https://evil.example.net/x/index.html"})
+    assert problems(publish(api, "apps", "order_card")) == {
+        ("html_url", "The host evil.example.net is not in catalog.allowed_hosts.")
+    }
+
+    save(api, "apps", "order_card", APP)
+    assert published_ok(api, "apps", "order_card")["published"] == saved["draft"]
+    revisions = api.get("/api/catalog/apps/order_card/revisions").json()["items"]
+    assert [r["version"] for r in revisions] == [1]
+    assert api.get("/api/catalog/tools/order_card/revisions").json() == {"items": []}  # per kind
+
+
+def test_a_tool_names_a_published_app(api, sign):
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+    save(api, "tools", "orders_get", TOOL | {"app": "order_card"})
+    assert problems(publish(api, "tools", "orders_get")) == {("app", "The app order_card does not exist.")}
+    save(api, "apps", "order_card", APP)
+    assert problems(publish(api, "tools", "orders_get")) == {("app", "The app order_card is not published.")}
+    check = api.post("/api/catalog/tools/check", json=TOOL | {"app": "order_card"}).json()
+    assert check["served"]["app"] == "order_card"
+    assert check["problems"] == [{"field": "app", "message": "The app order_card is not published."}]
+
+    published_ok(api, "apps", "order_card")
+    published_ok(api, "tools", "orders_get")
+    catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert catalog["apps"] == [APP | {"description": "", "enabled": True}]
+    assert catalog["tools"][0]["app"] == "order_card"
+
+    # Like a backend, an app in use stays: 409, rolled back.
+    unpublish = api.post("/api/catalog/apps/order_card/unpublish", headers=ADMIN)
+    assert (unpublish.status_code, unpublish.json()) == (
+        409,
+        {"detail": "The published tool orders_get uses this app."},
+    )
+    delete = api.delete("/api/catalog/apps/order_card", headers=ADMIN)
+    assert (delete.status_code, delete.json()) == (409, {"detail": "The tool orders_get uses this app."})
+    assert api.get("/api/catalog/apps/order_card").json()["state"] == "published"
+
+    # A disabled app is not served; its tool still is, and the MCP server shows it without the app.
+    save(api, "apps", "order_card", APP | {"enabled": False})
+    published_ok(api, "apps", "order_card")
+    catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert catalog["apps"] == []
+    assert [t["app"] for t in catalog["tools"]] == ["order_card"]
+
+
+def test_a_tool_without_an_app_keeps_its_json(api):
+    """`app` is left out when unset, so a tool saved before apps existed is not "changed"."""
+    orders_backend_and_tool(api)
+    entry = api.get("/api/catalog/tools/orders_get").json()
+    assert "app" not in entry["draft"]
+    assert "app" not in api.post("/api/catalog/tools/check", json=TOOL).json()["served"]
+
+
 def test_revisions_and_restore(api):
     save(api, "backends", "orders", BACKEND)
     published_ok(api, "backends", "orders")
@@ -722,7 +791,7 @@ def test_published_has_only_published_and_enabled_records(api, sign):
     save(api, "tools", "orders_get", TOOL | {"description": "Not yet."})
 
     catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
-    assert set(catalog) == {"version", "backends", "tools"}
+    assert set(catalog) == {"version", "backends", "tools", "apps"}
     assert [b["name"] for b in catalog["backends"]] == ["orders"]
     assert [(t["group"], t["name"], t["description"]) for t in catalog["tools"]] == [
         ("orders", "get", "Get an order.")
@@ -831,6 +900,7 @@ def test_the_mcp_servers_example_catalog_fits_the_spec_models():
     catalog = PublishedCatalog.model_validate(example)
     assert [b.name for b in catalog.backends] == [b["name"] for b in example["backends"]]
     assert [t.tool_name for t in catalog.tools] == [f"{t['group']}_{t['name']}" for t in example["tools"]]
+    assert [a.name for a in catalog.apps] == [a["name"] for a in example["apps"]]
 
 
 def test_publishing_the_example_records_serves_the_same_documents(api, sign):
@@ -838,6 +908,9 @@ def test_publishing_the_example_records_serves_the_same_documents(api, sign):
     for backend in example["backends"]:
         save(api, "backends", backend["name"], backend)
         published_ok(api, "backends", backend["name"])
+    for app in example["apps"]:
+        save(api, "apps", app["name"], app)
+        published_ok(api, "apps", app["name"])
     for tool in example["tools"]:
         name = f"{tool['group']}_{tool['name']}"
         # A served tool is also a tool an author could have written, once it says what it does.

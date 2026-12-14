@@ -76,8 +76,24 @@ CREATE TABLE IF NOT EXISTS catalog_tools (
     CONSTRAINT ck_catalog_tools_name CHECK (name ~ '^[a-z][a-z0-9_]*$')
 );
 
--- Every published spec, numbered 1, 2, ... per backend or tool. Kept when the backend or tool
--- is deleted, so the history stays and a new one of the same name continues the numbering.
+-- An app (AppSpec): a page an MCP host shows a tool's result in. The MCP server serves it as the
+-- resource ui://staat/<name>; a tool names it in its `app` field.
+CREATE TABLE IF NOT EXISTS catalog_apps (
+    name               varchar(64)  NOT NULL,
+    draft              jsonb        NOT NULL,
+    published          jsonb,
+    updated_by         varchar(100) NOT NULL,
+    updated_by_name    varchar(256) NOT NULL,
+    updated_at         timestamptz  NOT NULL DEFAULT now(),
+    published_by       varchar(100),
+    published_by_name  varchar(256),
+    published_at       timestamptz,
+    CONSTRAINT pk_catalog_apps PRIMARY KEY (name),
+    CONSTRAINT ck_catalog_apps_name CHECK (name ~ '^[a-z][a-z0-9_]*$')
+);
+
+-- Every published spec, numbered 1, 2, ... per backend, tool or app. Kept when the record is
+-- deleted, so the history stays and a new one of the same name continues the numbering.
 CREATE TABLE IF NOT EXISTS catalog_revisions (
     kind               varchar(10)  NOT NULL,
     name               varchar(64)  NOT NULL,
@@ -87,7 +103,7 @@ CREATE TABLE IF NOT EXISTS catalog_revisions (
     published_by_name  varchar(256) NOT NULL,
     published_at       timestamptz  NOT NULL DEFAULT now(),
     CONSTRAINT pk_catalog_revisions PRIMARY KEY (kind, name, version),
-    CONSTRAINT ck_catalog_revisions_kind CHECK (kind IN ('backend', 'tool')),
+    CONSTRAINT ck_catalog_revisions_kind CHECK (kind IN ('backend', 'tool', 'app')),
     CONSTRAINT ck_catalog_revisions_version CHECK (version >= 1)
 );
 

@@ -1,8 +1,8 @@
 # Agent Workspace API
 
 Our own API for the Agent Workspace web app: **people search** for the people picker,
-**projects** (the user's groups of chats) and the **tool catalog** (the backends and tools that
-the MCP server serves to agents). FastAPI, PostgreSQL, Microsoft Entra ID.
+**projects** (the user's groups of chats) and the **tool catalog** (the backends, tools and apps
+that the MCP server serves to agents). FastAPI, PostgreSQL, Microsoft Entra ID.
 
 The agents are not here. The web app talks to two services:
 
@@ -70,7 +70,7 @@ Every key is in `config.yaml`; there are no hidden defaults in the code.
 | `database.host`, `.port`, `.name`, `.user` | The PostgreSQL server |
 | `database.ssl_mode` | `prefer`; `require` for Azure Database for PostgreSQL |
 | `database.schema_name` | The schema with the app's tables (`staat`); the app's only search path |
-| `catalog.allowed_hosts` | Optional. Empty (the default): a backend's `base_url` may name any host. Not empty: only these hosts, checked on publish |
+| `catalog.allowed_hosts` | Optional. Empty (the default): a backend's `base_url` and an app's `html_url` may name any host. Not empty: only these hosts, checked on publish |
 | `catalog.admin_users` | GPNs of the people who may change, publish and delete catalog entries, **in quotes** (`['12345678', '012323']`): a GPN can start with 0, so an unquoted number stops the start |
 | `catalog.sensitivity_levels` | The data classification labels a tool's `sensitivity` may name, **lowest first**, e.g. `[Public, Internal, Confidential]`. The order decides which of two labels is higher. Empty (the default): no tool can name one |
 | `user_claims.gpn` | Name of the access token claim that holds the user's GPN (`user_gpn`); see [The tool catalog](#the-tool-catalog) |
@@ -99,20 +99,20 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `PUT /api/threads/{thread_id}/project` `{projectId}` | 204. Puts the chat in that project (and out of any other); `null` takes it out |
 | `GET /api/catalog/access` | `{canEdit, reason}`: whether the caller may edit the catalog; `reason` (else `null`) is the 403 text an edit would get |
 | `GET /api/catalog/options` | `{actionTypes, sensitivityLevels, descriptionLimit}`: the choices of a tool's classification fields, lowest first, and the most characters the agents' model accepts for a tool's description |
-| `GET /api/catalog/backends`, `GET /api/catalog/tools` | `{items: [{name, draft, published, state, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt, agentDescription}]}`, by name. `state`: `draft`, `published` or `changed`. `agentDescription`: a tool's description as the agent reads it (of what is published, else of the draft); `null` for a backend |
+| `GET /api/catalog/backends`, `GET /api/catalog/tools`, `GET /api/catalog/apps` | `{items: [{name, draft, published, state, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt, agentDescription}]}`, by name. `state`: `draft`, `published` or `changed`. `agentDescription`: a tool's description as the agent reads it (of what is published, else of the draft); `null` for a backend or app |
 | `POST /api/catalog/tools/check` `ToolSpec` | A draft as the API sees it: `{served, descriptionLength, descriptionLimit, problems: [{field, message}]}`. `served` is the tool as the MCP server would get it; `problems` is everything publishing would refuse. Nothing is stored. A field that could not be saved: 422 |
 | `POST /api/catalog/classification` `{tools}` | `{actionType, sensitivity, unknown}`: the highest action type and sensitivity among those tools (what is published, else the draft), for a skill that links them. `unknown`: the tools that are not in the catalog or do not say |
 | `GET /api/catalog/register?format=yaml\|json` | [The register](#the-register): every tool and skill the agents get, in the governance template's shape. YAML by default |
-| `GET /api/catalog/{kind}/{name}` | One entry (`kind`: `backends` or `tools`). 404 |
-| `PUT /api/catalog/backends/{name}` `BackendSpec`, `PUT /api/catalog/tools/{name}` `ToolSpec` | **Admin.** Creates the entry or replaces its draft; the published spec stays. A tool's `name` here is `<group>_<name>`. The path and the spec must name the same; only single fields are checked (422) |
-| `DELETE /api/catalog/{kind}/{name}` | **Admin.** 204; the revisions stay. A backend that a tool uses (draft or published): 409 |
+| `GET /api/catalog/{kind}/{name}` | One entry (`kind`: `backends`, `tools` or `apps`). 404 |
+| `PUT /api/catalog/backends/{name}` `BackendSpec`, `PUT /api/catalog/tools/{name}` `ToolSpec`, `PUT /api/catalog/apps/{name}` `AppSpec` | **Admin.** Creates the entry or replaces its draft; the published spec stays. A tool's `name` here is `<group>_<name>`. The path and the spec must name the same; only single fields are checked (422) |
+| `DELETE /api/catalog/{kind}/{name}` | **Admin.** 204; the revisions stay. A backend or app that a tool uses (draft or published): 409 |
 | `POST /api/catalog/{kind}/{name}/publish` | **Admin.** Checks the draft; with no problems it becomes the published spec and a new revision. Otherwise 422 with every problem: `{detail: [{field, message}]}` |
-| `POST /api/catalog/{kind}/{name}/unpublish` | **Admin.** The MCP server stops serving it; the draft stays. A backend that a published tool uses: 409 |
+| `POST /api/catalog/{kind}/{name}/unpublish` | **Admin.** The MCP server stops serving it; the draft stays. A backend or app that a published tool uses: 409 |
 | `GET /api/catalog/{kind}/{name}/revisions` | `{items: [{version, spec, publishedBy, publishedByName, publishedAt}]}`, newest first |
 | `POST /api/catalog/{kind}/{name}/revisions/{version}/restore` | **Admin.** That revision becomes the draft (also of a deleted entry); publish it to serve it |
 | `POST /api/catalog/openapi/operations` `{spec}` | **Admin.** The endpoints of an OpenAPI 3 spec (JSON or YAML text, at most 5 MB): `{title, version, server, security, suggestedBackend, operations: [{id, method, path, operationId, summary, tags, deprecated, toolName, unsupported}]}`. Nothing is stored. A spec it cannot read: 422 with the reason |
 | `POST /api/catalog/openapi/tool` `{spec, operation, backend}` | **Admin.** One endpoint (`operation`: its `id`, `GET /orders/{id}`) as `{tool: ToolSpec, warnings}`, naming `backend`, which need not exist yet. Nothing is stored; the web app saves it with `PUT /api/catalog/tools/{name}`. Unknown or unsupported endpoint: 422 |
-| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools}`: what is published and enabled (a tool only with its backend). A tool comes as a `ServedTool`: its description is the finished text the agent reads. `ETag`; 304 to a matching `If-None-Match` |
+| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools, apps}`: what is published and enabled (a tool only with its backend). A tool comes as a `ServedTool`: its description is the finished text the agent reads. `ETag`; 304 to a matching `If-None-Match` |
 | `GET /api/skills` | `{items: [{name, description, tools, state, publishedRevision, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt}]}`, by name; without instructions and files. `description` and `tools` are the draft's |
 | `GET /api/skills/{name}` | One skill: the list's fields plus `draft` and `published` (both `SkillSpec`; `published` is `null` when not published). 404 |
 | `PUT /api/skills/{name}` `SkillSpec` | **Admin.** Creates the skill or replaces its draft. The path and the spec must name the same; only shape and sizes are checked (422) |
@@ -162,6 +162,8 @@ app/prompt_default.j2    the built-in prompt template
 app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
 sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
+sql/seed_catalog_hello_app.sql   publishes the sample MCP app hello and its tool hello_greet; see its header
+sql/seed_skill_m365_agent.sql   publishes the skill m365-agent (chats with Microsoft 365 agents); see its header
 config.yaml, config.<env>.yaml   settings, no passwords
 scripts/                 build_zip.py builds the zip for Azure App Service, deploy_azure.py
                          deploys it; startup.sh starts it there
@@ -216,22 +218,23 @@ tests/                   tests/data/catalog.example.json: the catalog contract, 
 The MCP server (`staat-mcp`) serves two kinds of tools to agents: its own, written in Python,
 and the **catalog** tools, which are data stored here. A catalog tool is one call to a
 backend (`GET /orders/{order_id}`, or a POST whose answer streams back as Server-Sent Events).
-This API stores, checks, publishes and keeps the history of backends and tools; it never runs
-a tool. The MCP server fetches `GET /api/catalog/published` every few seconds and serves what
-it gets, without a restart.
+This API stores, checks, publishes and keeps the history of backends, tools and
+[apps](#apps); it never runs a tool. The MCP server fetches `GET /api/catalog/published` every
+few seconds and serves what it gets, without a restart.
 
 | Table | Holds |
 |---|---|
 | `catalog_backends` | One row per backend: `name`, `draft`, `published` (NULL: not published), `updated_by`, `updated_by_name`, `updated_at`, `published_by`, `published_by_name`, `published_at` |
 | `catalog_tools` | The same per tool; `name` is `<group>_<name>`, the name the agent sees |
-| `catalog_revisions` | Every published spec: `kind` (`backend`, `tool`), `name`, `version` (1, 2, ...), `spec`, `published_by`, `published_by_name`, `published_at` |
+| `catalog_apps` | The same per app |
+| `catalog_revisions` | Every published spec: `kind` (`backend`, `tool`, `app`), `name`, `version` (1, 2, ...), `spec`, `published_by`, `published_by_name`, `published_at` |
 
 `draft` and `published` hold the whole spec as JSON, so a new spec field needs no table change.
 `updated_by` and `published_by` are the admin's Entra object id; `updated_by_name` and
 `published_by_name` their display name at that time (the token's `name` claim, empty when it
 has none), for the web app to show.
 
-**The specs** are `BackendSpec` and `ToolSpec` in `app/schemas.py`, and in the API docs
+**The specs** are `BackendSpec`, `ToolSpec` and `AppSpec` in `app/schemas.py`, and in the API docs
 (`/docs`). Unlike the rest of this API their JSON names are snake_case, as in the MCP server's
 `config.yaml`. A spec is stored with every default filled in.
 
@@ -244,6 +247,8 @@ has none), for the web app to show.
   `errors` (`{status, contains, message}`). And the fields only its author and the register
   need: the sections `use_when`, `not_for`, `prerequisites` and `output`, and the
   classification `sensitivity` and `action_type`. Each is left out of the stored JSON when empty.
+  Last, `app`: the [app](#apps) a host shows the result in, left out when the tool has none.
+- App: `name`, `title`, `description`, `html_url`, `enabled`.
 
 **What is stored and what is served.** A `ToolSpec` is what an author writes and what is stored.
 The MCP server gets a `ServedTool`, which `ToolSpec.served()` makes from it:
@@ -418,6 +423,32 @@ configured here, not on the web app's registration:
 Then check a token: sign in through the web app, copy its token for this API and decode it
 (for example on https://jwt.ms); the claim must be there. A user who signed in before the
 change gets it with their next token.
+
+### Apps
+
+An app is a page that an MCP host (a chat that supports
+[MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)) shows a tool's result in.
+The page is built and hosted by agent-workspace-ui (`apps/staat-mcp-apps`, one folder per page);
+the app record says where it is and what a host calls it:
+
+```json
+{"name": "hello", "title": "Hello", "description": "Shows the greeting of the hello_greet tool.",
+ "html_url": "https://<apps host>/hello/index.html", "enabled": true}
+```
+
+- A tool shows its result in an app when its `app` names one. Publishing the tool needs the app
+  published, and an app that a tool uses can be neither unpublished nor deleted (409), as for
+  backends.
+- `GET /published` sends the published, enabled apps as `apps`. The MCP server serves each one as
+  the resource `ui://staat/<name>`, with the HTML it fetches from `html_url`, and gives each tool
+  that names it `_meta.ui.resourceUri`. A tool whose app is disabled is still served, without it.
+- On publish, the host of `html_url` must be in `catalog.allowed_hosts` when that is set. The
+  page's scripts, styles and fonts load from its own origin, which the MCP server allows in the
+  page's content security policy.
+- A redeploy of the pages needs no publish: the MCP server fetches the HTML again after
+  `catalog.refresh_seconds`. Publish again only when the URL, title or description changes.
+- `sql/seed_catalog_hello_app.sql` publishes the sample: the app `hello`, the tool `hello_greet`
+  shown in it, and its backend `demo` (staat-mcp's local mock backend).
 
 ### The register
 
@@ -722,7 +753,7 @@ In a SQL tool (pgAdmin, DBeaver, Azure Data Studio), run `CREATE SCHEMA IF NOT E
 SET search_path = staat;` first, then `sql/schema.sql` in the same session.
 If the app connects as a different user from the one that made the tables, that user needs
 `GRANT USAGE ON SCHEMA staat` and `SELECT, INSERT, UPDATE, DELETE` on its tables (`projects`,
-`project_threads`, `catalog_backends`, `catalog_tools`, `catalog_revisions`, `skills`,
+`project_threads`, `catalog_backends`, `catalog_tools`, `catalog_apps`, `catalog_revisions`, `skills`,
 `agent_skill_defaults`, `agent_prompts`, `agent_prompt_revisions`), and only `SELECT, INSERT` on
 `skill_revisions`: a published skill
 revision must never change, because conversations pin it. (Connecting as the tables' owner
@@ -743,6 +774,16 @@ WHERE length(published->>'description')
 
 `agent_prompts` and `agent_prompt_revisions` (the [agents' prompt](#the-agents-prompt)) are new
 tables: on a database that exists already, run `sql/schema.sql` again to create them.
+
+`catalog_apps` ([apps](#apps)) is new too. On a database that exists already, run
+`sql/schema.sql` again to create it, grant the app user on it, and let `catalog_revisions` hold
+app revisions:
+
+```sql
+ALTER TABLE catalog_revisions
+    DROP CONSTRAINT ck_catalog_revisions_kind,
+    ADD CONSTRAINT ck_catalog_revisions_kind CHECK (kind IN ('backend', 'tool', 'app'));
+```
 
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement
 on each database yourself, and put the change into `sql/schema.sql` (for new databases) and
