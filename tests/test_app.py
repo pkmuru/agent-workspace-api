@@ -66,6 +66,7 @@ def test_api_docs_describe_the_routes(anonymous):
     assert set(paths) == {
         "/healthz",
         "/readyz",
+        "/api/me",
         "/api/people",
         "/api/m365-agents",
         "/api/projects",

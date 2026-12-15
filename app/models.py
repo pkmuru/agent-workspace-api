@@ -44,10 +44,10 @@ class ProjectThread(Base):
 
 
 class CatalogRecord:
-    """The columns of catalog_backends, catalog_tools and agent_prompts: one record with a draft
-    and what is published.
+    """The columns of catalog_backends, catalog_tools, catalog_apps and agent_prompts: one record
+    with a draft and what is published.
 
-    `draft` and `published` hold a whole spec (BackendSpec, ToolSpec, PromptSpec in
+    `draft` and `published` hold a whole spec (BackendSpec, ToolSpec, AppSpec, PromptSpec in
     app/schemas.py) as JSON.
     none_as_null: Python None is SQL NULL (not published), not the JSON value `null`.
     """
@@ -73,8 +73,14 @@ class CatalogTool(CatalogRecord, Base):
     __tablename__ = "catalog_tools"
 
 
+class CatalogApp(CatalogRecord, Base):
+    """An MCP app (AppSpec): the page a host shows a tool's result in."""
+
+    __tablename__ = "catalog_apps"
+
+
 class CatalogRevision(Base):
-    """A published spec, kept for the history. `kind` is 'backend' or 'tool'."""
+    """A published spec, kept for the history. `kind` is 'backend', 'tool' or 'app'."""
 
     __tablename__ = "catalog_revisions"
 

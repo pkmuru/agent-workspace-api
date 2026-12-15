@@ -48,6 +48,17 @@ class PersonList(ApiModel):
     items: list[Person]
 
 
+class UserProfile(ApiModel):
+    """The signed-in user, from their access token (GET /api/me). A field is null when the token
+    does not carry its claim."""
+
+    oid: str
+    name: str | None = None
+    upn: str | None = None
+    email: str | None = None
+    gpn: str | None = None
+
+
 class M365Agent(ApiModel):
     """A Microsoft 365 (Copilot) agent the user can chat with."""
 
@@ -324,6 +335,13 @@ class ServedTool(Spec):
     headers: dict[str, str] | None = Field(default=None, description="Template, as query.")
     select: str | None = Field(default=None, description="JMESPath expression applied to the response.")
     errors: list[ErrorRule] = []
+    # Left out of the JSON when unset, so the tools saved before apps existed keep their JSON (and
+    # their state), and a tool without an app is served as before.
+    app: CatalogName | None = Field(
+        default=None,
+        exclude_if=unset,
+        description="The app (AppSpec) a host shows the result in; it must be published. None: text only.",
+    )
 
     @field_validator("input_schema")
     @classmethod
@@ -429,6 +447,31 @@ class ToolSpec(ServedTool):
         return ServedTool.model_validate(values | {"description": description, "annotations": annotations})
 
 
+# ---- An app: a page an MCP host shows a tool's result in (MCP Apps) -----------------------------
+#
+# The page is built and hosted by agent-workspace-ui (apps/staat-mcp-apps); the record says where
+# it is. The MCP server serves it as the resource ui://staat/<name>, fetching the HTML from
+# html_url, and gives each tool whose `app` names it `_meta.ui.resourceUri`.
+
+APP_TITLE_MAX = 100
+APP_DESCRIPTION_MAX = 1024
+
+
+class AppSpec(Spec):
+    """One app, as stored (draft and published) and as GET /published sends it."""
+
+    name: CatalogName
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=APP_TITLE_MAX)
+    ] = Field(description="What a host shows as the app's name.")
+    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=APP_DESCRIPTION_MAX)] = ""
+    html_url: Annotated[str, AfterValidator(absolute_http_url)] = Field(
+        description="The page's HTML, e.g. https://<apps host>/hello/index.html. Its host must be in "
+        "catalog.allowed_hosts, if set. Its scripts, styles and fonts may come from its own origin."
+    )
+    enabled: bool = True
+
+
 class Problem(ApiModel):
     """One thing publishing would refuse."""
 
@@ -471,7 +514,7 @@ class Classification(ApiModel):
 
 
 class CatalogEntry(ApiModel):
-    """A backend or tool as the admins see it: the draft and what is published."""
+    """A backend, tool or app as the admins see it: the draft and what is published."""
 
     name: str
     draft: dict[str, Any]
@@ -488,7 +531,7 @@ class CatalogEntry(ApiModel):
     agent_description: str | None = Field(
         default=None,
         description="A tool's description as the agent reads it (ServedTool.description): of what is "
-        "published, else of the draft. Null for a backend, and for a tool whose stored spec no "
+        "published, else of the draft. Null for a backend or app, and for a tool whose stored spec no "
         "longer fits the model.",
     )
 
@@ -559,11 +602,12 @@ class OpenApiTool(ApiModel):
 
 
 class PublishedCatalog(BaseModel):
-    """What the MCP server fetches: every published and enabled backend and tool."""
+    """What the MCP server fetches: every published and enabled backend, tool and app."""
 
     version: str = Field(description="Changes whenever the content changes; also the ETag.")
     backends: list[BackendSpec]
     tools: list[ServedTool]
+    apps: list[AppSpec]
 
 
 # ---- Skills ---------------------------------------------------------------------------------

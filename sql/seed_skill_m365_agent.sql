@@ -3,7 +3,8 @@
 -- `ask` with the chosen agent's id, which the web app puts first in the message as
 -- <m365_agent id="..." name="..." time_zone="..."/>.
 --
---     psql "$DATABASE_URL" -f sql/seed_skill_m365_agent.sql      (after sql/schema.sql)
+--     PGOPTIONS='-csearch_path=staat' psql "$DATABASE_URL" -f sql/seed_skill_m365_agent.sql      (after sql/schema.sql)
+--     (the schema of database.schema_name: without it psql looks in "public" and finds no tables)
 --
 -- Safe to run again: when the text below differs from what agents get, it replaces the draft and
 -- publishes it as the next revision (an edit made in the UI meanwhile is overwritten); otherwise it

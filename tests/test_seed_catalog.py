@@ -1,5 +1,6 @@
-"""sql/seed_catalog_staat.sql and sql/seed_catalog_hello_app.sql against a real PostgreSQL: they
-run (twice), and what they insert is what the API itself would have stored and published."""
+"""sql/seed_catalog_staat.sql, sql/seed_catalog_hello_app.sql and sql/seed_catalog_user_profile.sql
+against a real PostgreSQL: they run (twice), and what they insert is what the API itself would have
+stored and published."""
 
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from app.schemas import AppSpec, BackendSpec, ToolSpec
 
 SEED_SQL = Path(__file__).parent.parent / "sql" / "seed_catalog_staat.sql"
 HELLO_APP_SQL = Path(__file__).parent.parent / "sql" / "seed_catalog_hello_app.sql"
+USER_PROFILE_SQL = Path(__file__).parent.parent / "sql" / "seed_catalog_user_profile.sql"
 
 BACKENDS = ["assistant", "contacts", "insights"]
 TOOLS = ["assistant_ask", "assistant_chat", "contacts_search", "insights_get"]
@@ -101,3 +103,25 @@ def test_the_hello_app_seed_publishes_an_app_and_a_tool_shown_in_it(
     catalog = api.get("/api/catalog/published", headers={"Authorization": f"Bearer {sign()}"}).json()
     assert [a["name"] for a in catalog["apps"]] == ["hello"]
     assert [(t["group"], t["name"], t["app"]) for t in catalog["tools"]] == [("hello", "greet", "hello")]
+
+
+def test_the_user_profile_seed_publishes_the_tool_and_this_api_as_its_backend(
+    api: TestClient, schema_url: URL, sign
+) -> None:
+    assert run_seed(schema_url, USER_PROFILE_SQL) == 2
+    assert run_seed(schema_url, USER_PROFILE_SQL) == 2  # again: nothing changed
+
+    backend, tool = entries(api, "backends")["workspace"], entries(api, "tools")["user_profile"]
+    for item in (backend, tool):
+        assert item["state"] == "published", item["name"]
+    backend_spec = BackendSpec.model_validate(backend["published"])
+    assert backend_spec.model_dump(mode="json") == backend["published"]
+    assert backend_spec.auth == "obo"  # the user's own token, exchanged: GET /api/me answers for them
+    spec = ToolSpec.model_validate(tool["published"])
+    assert spec.model_dump(mode="json") == tool["published"]
+    assert tool_problems(spec) == []
+    assert (spec.backend, spec.method, spec.path) == ("workspace", "GET", "/api/me")
+    assert spec.input_schema["properties"] == {}  # the agent passes nothing about the user
+
+    catalog = api.get("/api/catalog/published", headers={"Authorization": f"Bearer {sign()}"}).json()
+    assert [(t["group"], t["name"]) for t in catalog["tools"]] == [("user", "profile")]

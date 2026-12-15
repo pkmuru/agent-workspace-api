@@ -55,7 +55,18 @@ def get_current_user(credentials: BearerDep) -> CurrentUser:
         name=claims.get("name", ""),
         access_token=credentials.credentials,
         gpn=gpn if isinstance(gpn, str) and gpn else None,
+        upn=first_claim(claims, "upn", "preferred_username", "unique_name"),
+        email=first_claim(claims, "email"),
     )
+
+
+def first_claim(claims: dict[str, Any], *names: str) -> str | None:
+    """The first of these claims that the token carries as non-empty text."""
+    for name in names:
+        value = claims.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]

@@ -1,9 +1,10 @@
-"""The tool catalog: backends and tools that the MCP server (staat-mcp) serves to agents.
+"""The tool catalog: backends, tools and apps that the MCP server (staat-mcp) serves to agents.
 
 This API stores, checks, publishes and keeps the history; it never runs a tool. The MCP
 server fetches `GET /api/catalog/published` every few seconds (with its ETag) and serves what
-it gets. Every backend and tool has a draft, which the admins edit, and the published spec,
-which the MCP server gets. Publishing checks the draft and reports all problems at once.
+it gets. Every backend, tool and app has a draft, which the admins edit, and the published spec,
+which the MCP server gets. Publishing checks the draft and reports all problems at once. An app
+is a page an MCP host shows a tool's result in; a tool names its app as it names its backend.
 
 How the routes are written (as in projects.py):
 - Reading needs a signed-in user; every change needs a catalog admin (CatalogAdminDep): a user
@@ -15,7 +16,7 @@ How the routes are written (as in projects.py):
   unpublishing or deleting a backend changes its row first (which waits for that lock), then
   looks for tools that use it and answers 409, leaving the change uncommitted, if there are
   any. PostgreSQL runs each statement on the newest committed data, so that second look sees
-  a tool published meanwhile.
+  a tool published meanwhile. A tool's app is kept in step the same way.
 """
 
 import json
@@ -50,12 +51,13 @@ from app.api.routes.skills import published_bundles
 from app.catalog_openapi import OpenApiError
 from app.core.config import settings
 from app.core.security import CurrentUser
-from app.models import AgentPrompt, CatalogBackend, CatalogRevision, CatalogTool
+from app.models import AgentPrompt, CatalogApp, CatalogBackend, CatalogRevision, CatalogTool
 from app.schemas import (
     ACTION_TYPES,
     AGENT_DESCRIPTION_MAX,
     DESCRIPTION_SECTIONS,
     PATH_PLACEHOLDER,
+    AppSpec,
     BackendSpec,
     CatalogAccess,
     CatalogEntry,
@@ -82,15 +84,15 @@ router = APIRouter(prefix="/catalog", tags=["catalog"])
 # MCP server calls it with an app-only token; get_catalog_reader checks the token instead.
 published_router = APIRouter(prefix="/catalog", tags=["catalog"])
 
-Table = type[CatalogBackend | CatalogTool]
+Table = type[CatalogBackend | CatalogTool | CatalogApp]
 # The tables with a draft and a published spec: entry() and save_draft() work on any of them
 # (the agents' prompt templates are stored the same way, see prompts.py).
-Record = CatalogBackend | CatalogTool | AgentPrompt
+Record = CatalogBackend | CatalogTool | CatalogApp | AgentPrompt
 
 
 class Kind(NamedTuple):
     table: Table
-    spec: type[BackendSpec | ToolSpec]
+    spec: type[BackendSpec | ToolSpec | AppSpec]
     revision_kind: str  # catalog_revisions.kind
     label: str  # for messages
 
@@ -98,8 +100,12 @@ class Kind(NamedTuple):
 KINDS = {
     "backends": Kind(CatalogBackend, BackendSpec, "backend", "Backend"),
     "tools": Kind(CatalogTool, ToolSpec, "tool", "Tool"),
+    "apps": Kind(CatalogApp, AppSpec, "app", "App"),
 }
-KindName = Annotated[Literal["backends", "tools"], Path(description="backends or tools")]
+KindName = Annotated[Literal["backends", "tools", "apps"], Path(description="backends, tools or apps")]
+# The field of a tool that names a record of that kind: one that a tool uses cannot be deleted or
+# unpublished.
+TOOL_FIELD = {"backends": "backend", "apps": "app"}
 Name = Annotated[str, Path(pattern=r"^[a-z][a-z0-9_]*$", max_length=64)]
 
 # Every "${...}" in a template (query, body, headers, error messages), an unclosed "${..." too.
@@ -183,18 +189,21 @@ def name_mismatch(path_name: str, spec_name: str) -> HTTPException:
     return invalid([problem("name", f"The path names {path_name!r}, the spec {spec_name!r}.")])
 
 
-def tool_using(backend: str, *, drafts: bool) -> Select:
-    """A query for one tool that uses the backend: published, or (drafts=True) also as a draft."""
-    uses = CatalogTool.published["backend"].astext == backend
+def tool_using(field: str, name: str, *, drafts: bool) -> Select:
+    """A query for one tool whose `field` (backend, app) names `name`: published, or (drafts=True)
+    also as a draft."""
+    uses = CatalogTool.published[field].astext == name
     if drafts:
-        uses = or_(uses, CatalogTool.draft["backend"].astext == backend)
+        uses = or_(uses, CatalogTool.draft[field].astext == name)
     return select(CatalogTool.name).where(uses).order_by(CatalogTool.name).limit(1)
 
 
 # ---- Checks on publish -----------------------------------------------------------------------
 
 
-def parse(kind: Kind, draft: dict[str, Any]) -> tuple[BackendSpec | ToolSpec | None, list[dict[str, str]]]:
+def parse(
+    kind: Kind, draft: dict[str, Any]
+) -> tuple[BackendSpec | ToolSpec | AppSpec | None, list[dict[str, str]]]:
     """The draft as a spec. A draft saved before the spec models changed may no longer fit them."""
     try:
         return kind.spec.model_validate(draft), []
@@ -204,12 +213,16 @@ def parse(kind: Kind, draft: dict[str, Any]) -> tuple[BackendSpec | ToolSpec | N
         ]
 
 
-def backend_problems(spec: BackendSpec) -> list[dict[str, str]]:
-    problems = []
-    host = urlparse(spec.base_url).hostname
+def host_problems(field: str, url: str) -> list[dict[str, str]]:
+    host = urlparse(url).hostname
     # An empty catalog.allowed_hosts (the default) allows any host.
     if settings.catalog.allowed_hosts and host not in settings.catalog.allowed_hosts:
-        problems.append(problem("base_url", f"The host {host} is not in catalog.allowed_hosts."))
+        return [problem(field, f"The host {host} is not in catalog.allowed_hosts.")]
+    return []
+
+
+def backend_problems(spec: BackendSpec) -> list[dict[str, str]]:
+    problems = host_problems("base_url", spec.base_url)
     if spec.auth in ("obo", "app") and not spec.scopes:
         problems.append(problem("scopes", f"auth {spec.auth} needs at least one scope."))
     if spec.auth == "api_key" and not spec.api_key_ref:
@@ -316,7 +329,22 @@ async def tool_backend_problems(
     return []
 
 
-def served_specs[S: (BackendSpec, ToolSpec)](
+async def tool_app_problems(
+    session: AsyncSession, spec: ToolSpec, *, lock: bool = True
+) -> list[dict[str, str]]:
+    """The tool's app, when it names one, exists and is published; locked as the backend is."""
+    if spec.app is None:
+        return []
+    query = select(CatalogApp.published).where(CatalogApp.name == spec.app)
+    app = (await session.execute(query.with_for_update(read=True) if lock else query)).one_or_none()
+    if app is None:
+        return [problem("app", f"The app {spec.app} does not exist.")]
+    if app.published is None:
+        return [problem("app", f"The app {spec.app} is not published.")]
+    return []
+
+
+def served_specs[S: (BackendSpec, ToolSpec, AppSpec)](
     spec_model: type[S], kind: str, rows: Sequence[Row[str, dict[str, Any] | None]]
 ) -> list[S]:
     """The enabled specs among published rows. A row that does not fit the spec model (stored
@@ -359,6 +387,11 @@ async def list_tools(session: SessionDep) -> CatalogEntryList:
     return await list_entries(session, CatalogTool)
 
 
+@router.get("/apps")
+async def list_apps(session: SessionDep) -> CatalogEntryList:
+    return await list_entries(session, CatalogApp)
+
+
 @router.get("/options")
 async def catalog_options() -> CatalogOptions:
     """The choices of a tool's classification fields, and the limit on what the agent reads."""
@@ -375,7 +408,11 @@ async def check_tool(spec: ToolSpec, session: SessionDep) -> ToolCheck:
     Nothing is stored. The web app shows `served` as "what the agent sees" and sends it to the
     MCP server's test route, so no rule of this API is written a second time there."""
     served = spec.served()
-    problems = tool_problems(spec) + await tool_backend_problems(session, spec, lock=False)
+    problems = (
+        tool_problems(spec)
+        + await tool_backend_problems(session, spec, lock=False)
+        + await tool_app_problems(session, spec, lock=False)
+    )
     return ToolCheck(
         served=served,
         description_length=len(served.description),
@@ -450,17 +487,26 @@ async def save_tool(name: Name, spec: ToolSpec, admin: CatalogAdminDep, session:
     return await save_draft(session, CatalogTool, name, spec.model_dump(mode="json"), admin)
 
 
+@router.put("/apps/{name}")
+async def save_app(name: Name, spec: AppSpec, admin: CatalogAdminDep, session: SessionDep) -> CatalogEntry:
+    """Creates the app or replaces its draft. Only single fields are checked; see publish."""
+    if spec.name != name:
+        raise name_mismatch(name, spec.name)
+    return await save_draft(session, CatalogApp, name, spec.model_dump(mode="json"), admin)
+
+
 @router.delete("/{kind}/{name}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_entry(kind: KindName, name: Name, admin: CatalogAdminDep, session: SessionDep) -> None:
-    """Deletes the draft and the published spec; the revisions stay. A backend that a tool uses
-    (as a draft or published) cannot be deleted: 409."""
+    """Deletes the draft and the published spec; the revisions stay. A backend or app that a
+    tool uses (as a draft or published) cannot be deleted: 409."""
     table = KINDS[kind].table
     deleted = await session.scalar(delete(table).where(table.name == name).returning(table.name))
     if deleted is None:
         raise not_found(KINDS[kind].label)
-    if kind == "backends" and (tool := await session.scalar(tool_using(name, drafts=True))):
+    field = TOOL_FIELD.get(kind)
+    if field and (tool := await session.scalar(tool_using(field, name, drafts=True))):
         # Not committed: get_session rolls the delete back.
-        raise conflict(f"The tool {tool} uses this backend.")
+        raise conflict(f"The tool {tool} uses this {field}.")
     await session.commit()
 
 
@@ -477,7 +523,13 @@ async def publish(kind: KindName, name: Name, admin: CatalogAdminDep, session: S
     if isinstance(spec, BackendSpec):
         problems += backend_problems(spec)
     elif isinstance(spec, ToolSpec):
-        problems += tool_problems(spec) + await tool_backend_problems(session, spec)
+        problems += (
+            tool_problems(spec)
+            + await tool_backend_problems(session, spec)
+            + await tool_app_problems(session, spec)
+        )
+    elif isinstance(spec, AppSpec):
+        problems += host_problems("html_url", spec.html_url)
     if spec is None or problems:
         raise invalid(problems)
 
@@ -521,8 +573,8 @@ async def publish(kind: KindName, name: Name, admin: CatalogAdminDep, session: S
 
 @router.post("/{kind}/{name}/unpublish")
 async def unpublish(kind: KindName, name: Name, admin: CatalogAdminDep, session: SessionDep) -> CatalogEntry:
-    """The MCP server stops serving it; the draft stays. A backend that a published tool uses
-    cannot be unpublished: 409."""
+    """The MCP server stops serving it; the draft stays. A backend or app that a published tool
+    uses cannot be unpublished: 409."""
     table = KINDS[kind].table
     clear = (
         update(table)
@@ -533,9 +585,10 @@ async def unpublish(kind: KindName, name: Name, admin: CatalogAdminDep, session:
     row = await session.scalar(clear)
     if row is None:
         raise not_found(KINDS[kind].label)
-    if kind == "backends" and (tool := await session.scalar(tool_using(name, drafts=False))):
+    field = TOOL_FIELD.get(kind)
+    if field and (tool := await session.scalar(tool_using(field, name, drafts=False))):
         # Not committed: get_session rolls the unpublish back.
-        raise conflict(f"The published tool {tool} uses this backend.")
+        raise conflict(f"The published tool {tool} uses this {field}.")
     unpublished = entry(row)
     await session.commit()
     return unpublished
@@ -624,13 +677,24 @@ async def offered(session: AsyncSession) -> tuple[list[BackendSpec], list[ToolSp
     return backends, tools
 
 
+async def offered_apps(session: AsyncSession) -> list[AppSpec]:
+    """Every published and enabled app, by name. A tool whose app is not among them is still
+    offered: the MCP server serves it without its app."""
+    rows = await session.execute(
+        select(CatalogApp.name, CatalogApp.published)
+        .where(CatalogApp.published.is_not(None))
+        .order_by(CatalogApp.name)
+    )
+    return served_specs(AppSpec, "app", rows.all())
+
+
 @published_router.get("/published", dependencies=[Depends(get_catalog_reader)])
 async def published_catalog(
     session: SessionDep, response: Response, if_none_match: Annotated[str | None, Header()] = None
 ) -> PublishedCatalog:
-    """What the MCP server serves: every published and enabled backend, and every published and
-    enabled tool whose backend is among them. A tool comes as the MCP server runs it
-    (ServedTool): its description is the finished text the agent reads.
+    """What the MCP server serves: every published and enabled backend and app, and every
+    published and enabled tool whose backend is among them. A tool comes as the MCP server runs
+    it (ServedTool): its description is the finished text the agent reads.
 
     `version` is a hash of the content, so it changes with every publish or unpublish that
     changes what the MCP server gets, and stays when nothing did. It is also the ETag: with
@@ -638,9 +702,11 @@ async def published_catalog(
     """
     backends, specs = await offered(session)
     tools = [spec.served() for spec in specs]
+    apps = await offered_apps(session)
     content = {
         "backends": [spec.model_dump(mode="json") for spec in backends],
         "tools": [tool.model_dump(mode="json") for tool in tools],
+        "apps": [app.model_dump(mode="json") for app in apps],
     }
     version = feed_version(content, response, if_none_match)  # 304 when the caller has it already
-    return PublishedCatalog(version=version, backends=backends, tools=tools)
+    return PublishedCatalog(version=version, backends=backends, tools=tools, apps=apps)

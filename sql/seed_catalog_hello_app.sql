@@ -1,7 +1,8 @@
 -- The sample MCP app, published: the app `hello` (agent-workspace-ui: apps/staat-mcp-apps/pages/hello),
 -- the tool `hello_greet` that is shown in it, and the backend `demo` that tool calls.
 --
---     psql "$DATABASE_URL" -f sql/seed_catalog_hello_app.sql      (after sql/schema.sql)
+--     PGOPTIONS='-csearch_path=staat' psql "$DATABASE_URL" -f sql/seed_catalog_hello_app.sql      (after sql/schema.sql)
+--     (the schema of database.schema_name: without it psql looks in "public" and finds no tables)
 --
 -- Safe to run again: it replaces the draft and the published spec of these three records (an edit
 -- made in the UI meanwhile is overwritten) and adds a revision only when a spec changed. Other

@@ -13,7 +13,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.api.deps import get_current_user
-from app.api.routes import catalog, health, m365_agents, people, projects, prompts, skills
+from app.api.routes import catalog, health, m365_agents, me, people, projects, prompts, skills
 from app.core.config import settings
 from app.core.db import engine
 
@@ -75,6 +75,7 @@ app.include_router(catalog.published_router, prefix="/api")
 app.include_router(skills.published_router, prefix="/api")
 app.include_router(prompts.published_router, prefix="/api")
 api = APIRouter(prefix="/api", dependencies=[Depends(get_current_user)])
+api.include_router(me.router)
 api.include_router(people.router)
 api.include_router(projects.router)
 api.include_router(catalog.router)

@@ -90,6 +90,7 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 
 | Route | Does |
 |---|---|
+| `GET /api/me` | `{oid, name, upn, email, gpn}`: the caller, from their token; a field is `null` when the token lacks its claim. The MCP server serves it as the catalog tool `user_profile` (`sql/seed_catalog_user_profile.sql`) |
 | `GET /api/people?q=&limit=` | `{items: [{id, displayName, email, jobTitle, department, officeLocation, phone}]}` |
 | `GET /api/m365-agents` | `{items: [{id, name, provider, description}]}`: the caller's [Microsoft 365 agents](#microsoft-365-agents), by name. 401 with a claims challenge, 502, 503 (not set up) or 504 (too slow) |
 | `GET /api/projects` | `{items: [{id, name, createdAt, updatedAt, threadIds}]}`: the caller's projects, by name |
@@ -152,7 +153,7 @@ app/core/db.py           the database engine, and one session per request
 app/core/security.py     reads and checks Entra access tokens
 app/api/deps.py          what routes ask for: SessionDep, CurrentUserDep, CatalogAdminDep, get_catalog_reader
 app/api/helpers.py       error answers (404, 422 with problems) and the version and ETag of a polled feed
-app/api/routes/          health.py, people.py, projects.py, catalog.py, skills.py, prompts.py
+app/api/routes/          health.py, me.py, people.py, projects.py, catalog.py, skills.py, prompts.py
 app/models.py            the tables' columns (SQLAlchemy)
 app/schemas.py           request and response bodies (Pydantic, camelCase JSON), the catalog specs, SkillSpec
 app/catalog_openapi.py   import from OpenAPI: one endpoint of a spec as a catalog tool
@@ -163,6 +164,7 @@ app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
 sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
 sql/seed_catalog_hello_app.sql   publishes the sample MCP app hello and its tool hello_greet; see its header
+sql/seed_catalog_user_profile.sql   publishes the tool user_profile (GET /api/me) and its backend workspace; see its header
 sql/seed_skill_m365_agent.sql   publishes the skill m365-agent (chats with Microsoft 365 agents); see its header
 config.yaml, config.<env>.yaml   settings, no passwords
 scripts/                 build_zip.py builds the zip for Azure App Service, deploy_azure.py
@@ -777,12 +779,15 @@ tables: on a database that exists already, run `sql/schema.sql` again to create 
 
 `catalog_apps` ([apps](#apps)) is new too. On a database that exists already, run
 `sql/schema.sql` again to create it, grant the app user on it, and let `catalog_revisions` hold
-app revisions:
+app revisions. Running `sql/schema.sql` again does not do that: it leaves a table that exists as
+it is, so until then publishing an app fails on `ck_catalog_revisions_kind`. Run it as the
+tables' owner (another user gets "must be owner of table catalog_revisions"), with the search
+path, as `sql/schema.sql`:
 
-```sql
-ALTER TABLE catalog_revisions
+```bash
+PGOPTIONS='-csearch_path=staat' psql "$DB" -v ON_ERROR_STOP=1 -c "ALTER TABLE catalog_revisions
     DROP CONSTRAINT ck_catalog_revisions_kind,
-    ADD CONSTRAINT ck_catalog_revisions_kind CHECK (kind IN ('backend', 'tool', 'app'));
+    ADD CONSTRAINT ck_catalog_revisions_kind CHECK (kind IN ('backend', 'tool', 'app'));"
 ```
 
 Running it again changes nothing. To change a table later, run the `ALTER TABLE ...` statement

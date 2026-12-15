@@ -1,7 +1,8 @@
 -- The STAAT tools that used to be Python code in staat-mcp (src/staat_mcp/features/contacts.py,
 -- insights.py, assistant.py), as catalog records: three backends and four tools, published.
 --
---     psql "$DATABASE_URL" -f sql/seed_catalog_staat.sql      (after sql/schema.sql)
+--     PGOPTIONS='-csearch_path=staat' psql "$DATABASE_URL" -f sql/seed_catalog_staat.sql      (after sql/schema.sql)
+--     (the schema of database.schema_name: without it psql looks in "public" and finds no tables)
 --
 -- Safe to run again: it replaces the draft and the published spec of these seven records (an
 -- edit made in the UI meanwhile is overwritten) and adds a revision only when a spec changed.
@@ -89,7 +90,10 @@ $seed$),
 {
   "name": "search",
   "group": "contacts",
-  "description": "Search the clients the user may see, by name, client id, phone number or free text.\n\nGive at least one of text, first_name, last_name, client_id or phone; every criterion given must match. Returns each client's id, name, date of birth, addresses, phones and accounts, best match first, and `total`, how many clients matched in all. When `total` is larger than the number of clients returned, narrow the search or get the next page with offset. When more than one client matches, list them for the user (name, date of birth, city, accounts) and ask which one they mean; then use that client's client_id with insights_get.",
+  "description": "Search the clients the user may see, by name, client id, phone number or free text.\n\nGive at least one of text, first_name, last_name, client_id or phone; every criterion given must match. When more than one client matches, list them for the user (name, date of birth, city, accounts) and ask which one they mean; then use that client's client_id with insights_get.",
+  "use_when": "The user asks about a client by name, client id or phone number.\nYou need a client_id for insights_get.",
+  "output": "Each client's id, name, date of birth, addresses, phones and accounts, best match first, and `total`, how many clients matched in all. When `total` is larger than the number of clients returned, narrow the search or get the next page with offset.",
+  "action_type": "READ",
   "annotations": {
     "readOnlyHint": true
   },
@@ -187,7 +191,10 @@ $seed$),
 {
   "name": "get",
   "group": "insights",
-  "description": "Get a client's insight document (retention pack): holdings, highlights and talking points.\n\nUse after the user has picked a client from contacts_search, or when they give a client id. Show the document to the user as returned.",
+  "description": "Get a client's insight document (retention pack): holdings, highlights and talking points. Show the document to the user as returned.",
+  "use_when": "The user asks for a client's retention pack, holdings, highlights or talking points.",
+  "prerequisites": "A client_id: one the user gave, or the one they picked from contacts_search.",
+  "action_type": "READ",
   "annotations": {
     "readOnlyHint": true
   },
@@ -253,6 +260,7 @@ $seed$),
   "name": "ask",
   "group": "assistant",
   "description": "Ask the STAAT assistant a free-text question about markets, products or house views.\n\nThe answer streams while it is generated and can take a while; the full text is returned at the end.",
+  "action_type": "READ",
   "annotations": {
     "readOnlyHint": true,
     "openWorldHint": true
@@ -299,6 +307,7 @@ $seed$),
   "name": "chat",
   "group": "assistant",
   "description": "Ask the STAAT assistant a free-text question and let the user follow its work live.\n\nSame answer as assistant_ask; while it works, the user's app receives the assistant's own status, text and follow-up events. The full answer is returned at the end.",
+  "action_type": "READ",
   "annotations": {
     "readOnlyHint": true,
     "openWorldHint": true

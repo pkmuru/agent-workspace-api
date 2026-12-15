@@ -40,6 +40,10 @@ class CurrentUser:
     access_token: str = field(repr=False)
     # The user's GPN, from the claim named by user_claims.gpn; None when the token has none.
     gpn: str | None = None
+    # Sign-in name (upn, else preferred_username or unique_name) and email (the `email` optional
+    # claim); None when the token has neither.
+    upn: str | None = None
+    email: str | None = None
 
 
 def read_access_token(token: str) -> dict[str, Any]:
