@@ -99,7 +99,7 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `DELETE /api/projects/{id}` | 204. Its chats are not deleted; they just leave the project |
 | `PUT /api/threads/{thread_id}/project` `{projectId}` | 204. Puts the chat in that project (and out of any other); `null` takes it out |
 | `GET /api/catalog/access` | `{canEdit, reason}`: whether the caller may edit the catalog; `reason` (else `null`) is the 403 text an edit would get |
-| `GET /api/catalog/options` | `{actionTypes, sensitivityLevels, descriptionLimit}`: the choices of a tool's classification fields, lowest first, and the most characters the agents' model accepts for a tool's description |
+| `GET /api/catalog/options` | `{actionTypes, sensitivityLevels, descriptionLimit, contextVariables}`: the choices of a tool's classification fields, lowest first, the most characters the agents' model accepts for a tool's description, and the [context variables](#context-variables) (`{name, description}`) a tool's templates may use |
 | `GET /api/catalog/backends`, `GET /api/catalog/tools`, `GET /api/catalog/apps` | `{items: [{name, draft, published, state, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt, agentDescription}]}`, by name. `state`: `draft`, `published` or `changed`. `agentDescription`: a tool's description as the agent reads it (of what is published, else of the draft); `null` for a backend or app |
 | `POST /api/catalog/tools/check` `ToolSpec` | A draft as the API sees it: `{served, descriptionLength, descriptionLimit, problems: [{field, message}]}`. `served` is the tool as the MCP server would get it; `problems` is everything publishing would refuse. Nothing is stored. A field that could not be saved: 422 |
 | `POST /api/catalog/classification` `{tools}` | `{actionType, sensitivity, unknown}`: the highest action type and sensitivity among those tools (what is published, else the draft), for a skill that links them. `unknown`: the tools that are not in the catalog or do not say |
@@ -245,7 +245,8 @@ has none), for the web app to show.
   `headers`, timeouts, `endpoints` (for the MCP server's Python tools), `probe_path`, `enabled`.
 - Tool: `name`, `group`, `description`, `annotations`, `enabled`, `input_schema` (JSON Schema),
   `backend`, `method`, `path` (with `{argument}`s), `mode` (`rest`, `sse`) and `sse`,
-  `query`/`body`/`headers` templates (`"${args.x}"` is the argument x), `select` (JMESPath),
+  `query`/`body`/`headers` templates (`"${args.x}"` is the argument x, `"${context.x}"` the
+  [context variable](#context-variables) x), `select` (JMESPath),
   `errors` (`{status, contains, message}`). And the fields only its author and the register
   need: the sections `use_when`, `not_for`, `prerequisites` and `output`, and the
   classification `sensitivity` and `action_type`. Each is left out of the stored JSON when empty.
@@ -328,8 +329,11 @@ tool can be saved. Publishing checks the rest and answers 422 with every problem
   empty); `obo` and `app` have scopes; `api_key` has `api_key_ref`.
 - tool: its backend exists and is published; `input_schema` is a valid JSON Schema; `select`
   is a valid JMESPath expression; every `{x}` in `path` and every `${args.x}` in the templates
-  (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`; a template
-  holds no other `${...}` (not `${args.x.y}`, not `${args.}`); `sse` only with `mode: sse`; it
+  (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`, and every
+  `${context.x}` is in `catalog.context`; no value of `query`, `body` or `headers` holds a
+  `${context.x}` together with an `${args.x}` (the argument could widen a filter on the user's
+  GPN); a template holds no other `${...}` (not `${args.x.y}`, not `${args.}`); `sse` only with
+  `mode: sse`; it
   has an `action_type`, and its hints do not say otherwise (READ with the read-only hint off or
   the destructive hint on; PREPARE or ACT with the read-only hint on); its `sensitivity`, when
   it has one, is one of `catalog.sensitivity_levels`.
@@ -425,6 +429,40 @@ configured here, not on the web app's registration:
 Then check a token: sign in through the web app, copy its token for this API and decode it
 (for example on https://jwt.ms); the claim must be there. A user who signed in before the
 change gets it with their next token.
+
+### Context variables
+
+A backend that needs the signed-in user's GPN or email in the request gets it from a **context
+variable**, never from an argument: an argument is whatever the agent sends, so it could be
+anyone's GPN. `"${context.user_gpn}"` in a tool's `query`, `body`, `headers` or error messages is
+filled in by the MCP server on every call, from the user's validated token. The agent neither sees
+nor sets it.
+
+```json
+"body": {"advisorGpn": "${context.user_gpn}", "requestedBy": "${context.user_email}"}
+```
+
+The variables are `catalog.context` in `config.yaml`: a name, a description and the claims to
+read, the first one present wins:
+
+```yaml
+catalog:
+  context:
+    - {name: user_gpn, description: "The signed-in user's GPN", claims: [user_gpn]}
+    - {name: user_email, description: "The signed-in user's email address", claims: [email]}
+```
+
+- The defaults are `user_gpn`, `user_email`, `user_upn`, `user_name` and `user_oid`.
+- `GET /api/catalog/options` lists them for the web app's editor ("Insert context").
+- They work in `query`, `body` and `headers` (and error messages), not in the `path`.
+- Publishing refuses a name that is not there, and a value that holds a context variable together
+  with an argument: `"advisorGpn eq '${context.user_gpn}' and name eq '${args.name}'"` would let
+  the agent widen the filter. Give each a value of its own.
+- A header carries ASCII only: put a name or other free text in the query or body.
+- `GET /api/catalog/published` sends them as `context`. A new variable is a change here only: the
+  MCP server fills in whatever it is sent.
+- The claims are those of the user's token **for the MCP server** (its app registration), not
+  for this API. A claim the token lacks leaves the value out, like an empty argument.
 
 ### Apps
 

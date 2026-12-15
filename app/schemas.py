@@ -243,7 +243,9 @@ class ErrorRule(Spec):
 
     status: Annotated[int, Field(ge=300, le=599)]
     contains: str | None = Field(default=None, description="Only when the response body contains this text.")
-    message: str = Field(description='Template: "${args.x}" is the argument x, as text.')
+    message: str = Field(
+        description='Template: "${args.x}" is the argument x, "${context.x}" the context variable x, as text.'
+    )
 
 
 def unset(value: object) -> bool:
@@ -329,7 +331,9 @@ class ServedTool(Spec):
     mode: Literal["rest", "sse"] = "rest"
     sse: SseSpec | None = Field(default=None, description="Only with mode sse.")
     query: dict[str, JsonValue] | None = Field(
-        default=None, description='Template: "${args.x}" is the argument x, keeping its type.'
+        default=None,
+        description='Template: "${args.x}" is the argument x, keeping its type; "${context.x}" is the '
+        "context variable x (catalog.context), filled in by the MCP server from the user's token.",
     )
     body: JsonValue = Field(default=None, description="Template, as query.")
     headers: dict[str, str] | None = Field(default=None, description="Template, as query.")
@@ -489,12 +493,21 @@ class ToolCheck(ApiModel):
     problems: list[Problem]
 
 
+class ContextVariableOption(ApiModel):
+    name: str
+    description: str
+
+
 class CatalogOptions(ApiModel):
-    """The choices of a tool's classification fields, for the web app's editor."""
+    """The choices of a tool's classification fields, and the context variables a tool's templates
+    may use, for the web app's editor."""
 
     action_types: list[ActionType] = Field(description="Lowest to highest.")
     sensitivity_levels: list[str] = Field(description="catalog.sensitivity_levels, lowest to highest.")
     description_limit: int = Field(description="The most the agents' model accepts for a tool.")
+    context_variables: list[ContextVariableOption] = Field(
+        description='catalog.context: what "${context.<name>}" may name.'
+    )
 
 
 class ToolNames(ApiModel):
@@ -601,13 +614,24 @@ class OpenApiTool(ApiModel):
     warnings: list[str] = Field(description="What to check before publishing.")
 
 
+class ContextVariableSpec(Spec):
+    """A context variable as the MCP server gets it: "${context.<name>}" is the first of `claims`
+    that the user's token for the MCP server carries."""
+
+    name: str
+    description: str
+    claims: list[str]
+
+
 class PublishedCatalog(BaseModel):
-    """What the MCP server fetches: every published and enabled backend, tool and app."""
+    """What the MCP server fetches: every published and enabled backend, tool and app, and the
+    context variables (catalog.context) the tools' templates may use."""
 
     version: str = Field(description="Changes whenever the content changes; also the ETag.")
     backends: list[BackendSpec]
     tools: list[ServedTool]
     apps: list[AppSpec]
+    context: list[ContextVariableSpec]
 
 
 # ---- Skills ---------------------------------------------------------------------------------

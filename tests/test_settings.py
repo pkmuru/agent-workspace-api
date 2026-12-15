@@ -29,6 +29,8 @@ catalog:
   allowed_hosts: [Orders.Example.com]
   admin_users: ['012345', "7"]
   sensitivity_levels: [Internal, Confidential]
+  context:
+    - {name: user_gpn, description: The user's GPN, claims: [user_gpn]}
 user_claims:
   gpn: user_gpn
 m365_agents:
@@ -70,6 +72,20 @@ def test_prod_changes_single_keys(tmp_path):
     assert read.catalog.allowed_hosts == ["orders.example.com"]  # lowercase, as a URL's host
     assert read.catalog.admin_users == ["012345", "7"]
     assert read.catalog.sensitivity_levels == ["Internal", "Confidential"]  # lowest first
+    assert [(c.name, c.claims) for c in read.catalog.context] == [("user_gpn", ["user_gpn"])]
+
+
+def test_a_context_variable_has_a_unique_name_and_a_claim(tmp_path):
+    twice = (
+        "catalog:\n  context:\n"
+        "    - {name: gpn, description: a, claims: [x]}\n"
+        "    - {name: gpn, description: b, claims: [y]}\n"
+    )
+    with pytest.raises(ValidationError, match="context variable names must be unique: gpn"):
+        read_settings(tmp_path, prod=twice)
+    no_claim = "catalog:\n  context:\n    - {name: gpn, description: a, claims: []}\n"
+    with pytest.raises(ValidationError, match=r"catalog\.context\.0\.claims"):
+        read_settings(tmp_path, prod=no_claim)
 
 
 def test_settings_come_only_from_the_yaml_files(tmp_path, monkeypatch):

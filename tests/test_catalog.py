@@ -14,7 +14,7 @@ import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 
-from app.core.config import settings
+from app.core.config import ContextVariable, settings
 from app.schemas import PublishedCatalog, ToolSpec
 
 EXAMPLE = Path(__file__).parent / "data" / "catalog.example.json"
@@ -349,10 +349,53 @@ def test_check_shows_a_draft_as_served_with_what_publish_would_refuse(api):
 
 
 def test_options_are_the_choices_of_the_classification_fields(api):
-    assert api.get("/api/catalog/options").json() == {
+    options = api.get("/api/catalog/options").json()
+    assert options | {"contextVariables": None} == {
         "actionTypes": ["READ", "PREPARE", "ACT"],
         "sensitivityLevels": ["Public", "Internal", "Confidential"],
         "descriptionLimit": 1024,
+        "contextVariables": None,
+    }
+    # catalog.context of config.yaml: name and description, for the editor's "Insert context" list.
+    assert options["contextVariables"][0] == {"name": "user_gpn", "description": "The signed-in user's GPN"}
+    assert [variable["name"] for variable in options["contextVariables"]] == [
+        "user_gpn",
+        "user_email",
+        "user_upn",
+        "user_name",
+        "user_oid",
+    ]
+
+
+def test_templates_may_use_the_context_variables(api):
+    """ "${context.<name>}" is filled in by the MCP server from the user's token: allowed when the
+    name is in catalog.context, refused otherwise."""
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+    known = {
+        "query": {"$filter": "advisorGpn eq '${context.user_gpn}'", "id": "${args.order_id}"},
+        "body": {"advisorGpn": "${context.user_gpn}"},
+        "headers": {"X-User": "${context.user_email}"},
+        # An error message is text for the agent, never sent to the backend: both may be in one.
+        "errors": [{"status": 403, "message": "${context.user_upn} may not see ${args.order_id}."}],
+    }
+    save(api, "tools", "orders_get", TOOL | known)
+    published_ok(api, "tools", "orders_get")
+
+    save(api, "tools", "orders_get", TOOL | {"query": {"gpn": "${context.gpn}"}})
+    known_names = "user_gpn, user_email, user_upn, user_name, user_oid"
+    assert problems(publish(api, "tools", "orders_get")) == {
+        ("query", f"${{context.gpn}}: not a context variable; known: {known_names}.")
+    }
+
+    # In one value, the argument could widen a filter on the user's GPN.
+    mixed = "advisorGpn eq '${context.user_gpn}' and id eq '${args.order_id}'"
+    save(api, "tools", "orders_get", TOOL | {"query": {"$filter": mixed}})
+    assert problems(publish(api, "tools", "orders_get")) == {
+        (
+            "query",
+            f"{mixed!r}: a context variable and an argument in one value; give each a value of its own.",
+        )
     }
 
 
@@ -498,7 +541,7 @@ def test_publish_reports_every_problem_at_once(api):
     assert ("backend", "The backend missing does not exist.") in found
     assert ("path", "{line} is not a property of input_schema.") in found
     assert ("query", "${args.query}: not a property of input_schema.") in found
-    plain = "only ${args.<name>} is allowed, with a plain argument name."
+    plain = "only ${args.<name>} or ${context.<name>} is allowed, with a plain name."
     assert {("body", f"${{args.customer.id}}: {plain}"), ("body", f"${{args.}}: {plain}")} <= found
     assert ("body", f"${{user.id}}: {plain}") in found
     assert ("sse", "Only allowed with mode sse.") in found
@@ -547,7 +590,10 @@ def test_error_messages_are_templates_too(api):
     save(api, "tools", "orders_get", TOOL | {"errors": errors})
     assert problems(publish(api, "tools", "orders_get")) == {
         ("errors.1.message", "${args.order}: not a property of input_schema."),
-        ("errors.2.message", "${args.order_id: only ${args.<name>} is allowed, with a plain argument name."),
+        (
+            "errors.2.message",
+            "${args.order_id: only ${args.<name>} or ${context.<name>} is allowed, with a plain name.",
+        ),
     }
 
 
@@ -791,7 +837,7 @@ def test_published_has_only_published_and_enabled_records(api, sign):
     save(api, "tools", "orders_get", TOOL | {"description": "Not yet."})
 
     catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
-    assert set(catalog) == {"version", "backends", "tools", "apps"}
+    assert set(catalog) == {"version", "backends", "tools", "apps", "context"}
     assert [b["name"] for b in catalog["backends"]] == ["orders"]
     assert [(t["group"], t["name"], t["description"]) for t in catalog["tools"]] == [
         ("orders", "get", "Get an order.")
@@ -884,6 +930,30 @@ def test_published_has_an_etag_and_a_version_that_follows_publish_and_unpublish(
     assert third["version"] not in {first.json()["version"], second.json()["version"]}
 
 
+def test_published_carries_the_context_variables_and_a_change_is_a_new_version(api, sign, monkeypatch):
+    url = "/api/catalog/published"
+    headers = bearer(sign())
+    first = api.get(url, headers=headers).json()
+    assert first["context"][0] == {
+        "name": "user_gpn",
+        "description": "The signed-in user's GPN",
+        "claims": ["user_gpn"],
+    }
+
+    # A context variable added in config.yaml reaches the MCP server with the next poll.
+    department = ContextVariable(
+        name="user_department", description="The user's department", claims=["department"]
+    )
+    monkeypatch.setattr(settings.catalog, "context", [*settings.catalog.context, department])
+    second = api.get(url, headers=headers).json()
+    assert second["context"][-1] == {
+        "name": "user_department",
+        "description": "The user's department",
+        "claims": ["department"],
+    }
+    assert second["version"] != first["version"]
+
+
 # ---- The contract with the MCP server --------------------------------------------------------
 
 
@@ -901,6 +971,7 @@ def test_the_mcp_servers_example_catalog_fits_the_spec_models():
     assert [b.name for b in catalog.backends] == [b["name"] for b in example["backends"]]
     assert [t.tool_name for t in catalog.tools] == [f"{t['group']}_{t['name']}" for t in example["tools"]]
     assert [a.name for a in catalog.apps] == [a["name"] for a in example["apps"]]
+    assert [c.name for c in catalog.context] == [c["name"] for c in example["context"]]
 
 
 def test_publishing_the_example_records_serves_the_same_documents(api, sign):

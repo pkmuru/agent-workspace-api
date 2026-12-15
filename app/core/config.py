@@ -67,6 +67,25 @@ def quoted(value: Any) -> Any:
 Gpn = Annotated[str, BeforeValidator(quoted), Field(min_length=1)]
 
 
+class ContextVariable(BaseModel):
+    """A value the MCP server fills in from the signed-in user's token: "${context.<name>}" in a
+    tool's query, body, headers or error messages. Never an argument the agent sets."""
+
+    model_config = NO_UNKNOWN_KEYS
+
+    name: Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+    description: NonEmpty
+    # Claims of the user's token for the MCP server; the first one the token carries is the value.
+    claims: list[NonEmpty] = Field(min_length=1)
+
+
+def unique_names(variables: list[ContextVariable]) -> list[ContextVariable]:
+    names = [variable.name for variable in variables]
+    if duplicates := sorted({name for name in names if names.count(name) > 1}):
+        raise ValueError(f"context variable names must be unique: {', '.join(duplicates)}")
+    return variables
+
+
 class CatalogSettings(BaseModel):
     model_config = NO_UNKNOWN_KEYS
 
@@ -75,6 +94,7 @@ class CatalogSettings(BaseModel):
     admin_users: list[Gpn]
     # Lowest first: the order decides which of two labels is the higher one.
     sensitivity_levels: list[Annotated[str, Field(min_length=1, max_length=64)]]
+    context: Annotated[list[ContextVariable], AfterValidator(unique_names)]
 
 
 class UserClaimsSettings(BaseModel):

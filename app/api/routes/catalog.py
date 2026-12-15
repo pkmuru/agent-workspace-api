@@ -66,6 +66,8 @@ from app.schemas import (
     CatalogRevisionList,
     CatalogRevisionOut,
     Classification,
+    ContextVariableOption,
+    ContextVariableSpec,
     OpenApiOperationList,
     OpenApiSpecIn,
     OpenApiTool,
@@ -109,9 +111,11 @@ TOOL_FIELD = {"backends": "backend", "apps": "app"}
 Name = Annotated[str, Path(pattern=r"^[a-z][a-z0-9_]*$", max_length=64)]
 
 # Every "${...}" in a template (query, body, headers, error messages), an unclosed "${..." too.
-# Only "${args.<name>}" with a plain argument name is valid: what the MCP server fills in.
+# Valid are what the MCP server fills in: "${args.<name>}" with a plain argument name, and
+# "${context.<name>}" with the name of a context variable (catalog.context).
 REFERENCE = re.compile(r"\$\{[^}]*\}?")
 ARGUMENT = re.compile(r"\$\{args\.([A-Za-z_][A-Za-z0-9_]*)\}")
+CONTEXT = re.compile(r"\$\{context\.([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 # ---- Helpers ---------------------------------------------------------------------------------
@@ -241,6 +245,17 @@ def references_in(template: Any) -> list[str]:
     return []
 
 
+def mixed_values(template: Any) -> list[str]:
+    """The strings of a JSON template that hold a "${context.x}" and an "${args.x}" together."""
+    if isinstance(template, str):
+        return [template] if CONTEXT.search(template) and ARGUMENT.search(template) else []
+    if isinstance(template, dict):
+        return [found for value in template.values() for found in mixed_values(value)]
+    if isinstance(template, list):
+        return [found for value in template for found in mixed_values(value)]
+    return []
+
+
 def tool_problems(spec: ToolSpec) -> list[dict[str, str]]:
     """Everything about the tool itself; its backend is checked in the database."""
     problems = []
@@ -258,13 +273,24 @@ def tool_problems(spec: ToolSpec) -> list[dict[str, str]]:
     templates = {"query": spec.query, "body": spec.body, "headers": spec.headers} | {
         f"errors.{index}.message": rule.message for index, rule in enumerate(spec.errors)
     }
+    context = [variable.name for variable in settings.catalog.context]
     for field, template in templates.items():
         for reference in references_in(template):
-            if not (argument := ARGUMENT.fullmatch(reference)):
-                message = "only ${args.<name>} is allowed, with a plain argument name"
+            if variable := CONTEXT.fullmatch(reference):
+                if variable.group(1) not in context:
+                    known = ", ".join(context) or "none (catalog.context is empty)"
+                    problems.append(problem(field, f"{reference}: not a context variable; known: {known}."))
+            elif not (argument := ARGUMENT.fullmatch(reference)):
+                message = "only ${args.<name>} or ${context.<name>} is allowed, with a plain name"
                 problems.append(problem(field, f"{reference}: {message}."))
             elif argument.group(1) not in arguments:
                 problems.append(problem(field, f"{reference}: not a property of input_schema."))
+    # In one value, an argument (what the agent sends) could change what the user's value means,
+    # e.g. widen a filter: "owner eq '${context.user_gpn}' and name eq '${args.name}'".
+    for field in ("query", "body", "headers"):
+        for value in mixed_values(templates[field]):
+            message = "a context variable and an argument in one value; give each a value of its own"
+            problems.append(problem(field, f"{value!r}: {message}."))
 
     if spec.select is not None:
         try:
@@ -394,11 +420,16 @@ async def list_apps(session: SessionDep) -> CatalogEntryList:
 
 @router.get("/options")
 async def catalog_options() -> CatalogOptions:
-    """The choices of a tool's classification fields, and the limit on what the agent reads."""
+    """The choices of a tool's classification fields, the limit on what the agent reads, and the
+    context variables a tool's templates may use."""
     return CatalogOptions(
         action_types=list(ACTION_TYPES),
         sensitivity_levels=settings.catalog.sensitivity_levels,
         description_limit=AGENT_DESCRIPTION_MAX,
+        context_variables=[
+            ContextVariableOption(name=variable.name, description=variable.description)
+            for variable in settings.catalog.context
+        ],
     )
 
 
@@ -694,7 +725,8 @@ async def published_catalog(
 ) -> PublishedCatalog:
     """What the MCP server serves: every published and enabled backend and app, and every
     published and enabled tool whose backend is among them. A tool comes as the MCP server runs
-    it (ServedTool): its description is the finished text the agent reads.
+    it (ServedTool): its description is the finished text the agent reads. `context` is
+    catalog.context: the context variables the MCP server fills in from the user's token.
 
     `version` is a hash of the content, so it changes with every publish or unpublish that
     changes what the MCP server gets, and stays when nothing did. It is also the ETag: with
@@ -703,10 +735,14 @@ async def published_catalog(
     backends, specs = await offered(session)
     tools = [spec.served() for spec in specs]
     apps = await offered_apps(session)
+    context = [
+        ContextVariableSpec.model_validate(variable.model_dump()) for variable in settings.catalog.context
+    ]
     content = {
         "backends": [spec.model_dump(mode="json") for spec in backends],
         "tools": [tool.model_dump(mode="json") for tool in tools],
         "apps": [app.model_dump(mode="json") for app in apps],
+        "context": [variable.model_dump(mode="json") for variable in context],
     }
     version = feed_version(content, response, if_none_match)  # 304 when the caller has it already
-    return PublishedCatalog(version=version, backends=backends, tools=tools, apps=apps)
+    return PublishedCatalog(version=version, backends=backends, tools=tools, apps=apps, context=context)
