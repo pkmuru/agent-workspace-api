@@ -459,6 +459,12 @@ class ToolSpec(ServedTool):
 
 APP_TITLE_MAX = 100
 APP_DESCRIPTION_MAX = 1024
+AppDisplay = Literal["inline", "drawer"]
+
+
+def inline(value: str) -> bool:
+    """For Field(exclude_if=...): leaves an app's display out of the JSON while it is the default."""
+    return value == "inline"
 
 
 class AppSpec(Spec):
@@ -474,6 +480,14 @@ class AppSpec(Spec):
         "catalog.allowed_hosts, if set. Its scripts, styles and fonts may come from its own origin."
     )
     enabled: bool = True
+    # Left out of the JSON while it is the default, so an app saved before the field existed keeps
+    # its JSON (and its state), and the MCP server gets it only when it says something.
+    display: AppDisplay = Field(
+        default="inline",
+        exclude_if=inline,
+        description="Where a chat shows the app at first: inline, in the conversation where the tool "
+        "was called, or drawer, in the panel beside it. The user can move it either way.",
+    )
 
 
 class Problem(ApiModel):

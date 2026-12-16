@@ -164,6 +164,7 @@ app/directory.py         the fake people directory
 sql/schema.sql           creates the tables
 sql/seed_catalog_staat.sql   inserts the STAAT catalog records (contacts, insights, assistant); see its header
 sql/seed_catalog_hello_app.sql   publishes the sample MCP app hello and its tool hello_greet; see its header
+sql/seed_catalog_contacts_app.sql  publishes the sample MCP app contacts (shown in the drawer) and links contacts_search to it
 sql/seed_catalog_user_profile.sql   publishes the tool user_profile (GET /api/me) and its backend workspace; see its header
 sql/seed_skill_m365_agent.sql   publishes the skill m365-agent (chats with Microsoft 365 agents); see its header
 config.yaml, config.<env>.yaml   settings, no passwords
@@ -251,7 +252,7 @@ has none), for the web app to show.
   need: the sections `use_when`, `not_for`, `prerequisites` and `output`, and the
   classification `sensitivity` and `action_type`. Each is left out of the stored JSON when empty.
   Last, `app`: the [app](#apps) a host shows the result in, left out when the tool has none.
-- App: `name`, `title`, `description`, `html_url`, `enabled`.
+- App: `name`, `title`, `description`, `html_url`, `enabled`, `display` (`inline` or `drawer`).
 
 **What is stored and what is served.** A `ToolSpec` is what an author writes and what is stored.
 The MCP server gets a `ServedTool`, which `ToolSpec.served()` makes from it:
@@ -476,6 +477,10 @@ the app record says where it is and what a host calls it:
  "html_url": "https://<apps host>/hello/index.html", "enabled": true}
 ```
 
+- `display` says where a chat shows the app at first: `inline` (the default, left out of the
+  JSON), in the conversation where the tool was called, or `drawer`, in the panel beside it. The
+  user can move it either way. The MCP server passes `drawer` on to hosts as
+  `_meta["staat/display"]` on the resource.
 - A tool shows its result in an app when its `app` names one. Publishing the tool needs the app
   published, and an app that a tool uses can be neither unpublished nor deleted (409), as for
   backends.
@@ -488,7 +493,8 @@ the app record says where it is and what a host calls it:
 - A redeploy of the pages needs no publish: the MCP server fetches the HTML again after
   `catalog.refresh_seconds`. Publish again only when the URL, title or description changes.
 - `sql/seed_catalog_hello_app.sql` publishes the sample: the app `hello`, the tool `hello_greet`
-  shown in it, and its backend `demo` (staat-mcp's local mock backend).
+  shown in it, and its backend `demo` (staat-mcp's local mock backend). `sql/seed_catalog_contacts_app.sql`
+  publishes the second sample, an app shown in the drawer: `contacts`, linked to `contacts_search`.
 
 ### The register
 

@@ -651,7 +651,7 @@ def test_an_app_is_a_record_like_the_others(api):
     assert [item["name"] for item in api.get("/api/catalog/apps").json()["items"]] == ["order_card"]
 
     # A draft's fields are checked on save; the host on publish.
-    for wrong in ({"title": ""}, {"html_url": "/order_card/index.html"}, {"csp": {}}):
+    for wrong in ({"title": ""}, {"html_url": "/order_card/index.html"}, {"csp": {}}, {"display": "modal"}):
         assert put(api, "apps", "order_card", APP | wrong).status_code == 422
     assert put(api, "apps", "other", APP).status_code == 422  # the path names another app
     save(api, "apps", "order_card", APP | {"html_url": "https://evil.example.net/x/index.html"})
@@ -664,6 +664,17 @@ def test_an_app_is_a_record_like_the_others(api):
     revisions = api.get("/api/catalog/apps/order_card/revisions").json()["items"]
     assert [r["version"] for r in revisions] == [1]
     assert api.get("/api/catalog/tools/order_card/revisions").json() == {"items": []}  # per kind
+
+
+def test_an_apps_display_is_stored_only_when_it_is_the_drawer(api, sign):
+    """inline is the default and stays out of the JSON, so apps saved before the field existed keep
+    their JSON; drawer is stored and served."""
+    assert "display" not in save(api, "apps", "order_card", APP | {"display": "inline"})["draft"]
+    drawer = save(api, "apps", "order_card", APP | {"display": "drawer"})["draft"]
+    assert drawer["display"] == "drawer"
+    published_ok(api, "apps", "order_card")
+    catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert catalog["apps"][0]["display"] == "drawer"
 
 
 def test_a_tool_names_a_published_app(api, sign):
