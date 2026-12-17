@@ -70,7 +70,7 @@ async def values_for(session: AsyncSession, agent_id: str, skills: list[str] | N
     """What a template is rendered on, for that agent: the tools the agents get, and the named
     skills in that order (None: the agent's default skills). A skill that is not published is
     left out, as the agents' feed leaves it out."""
-    _, tools = await offered(session)
+    tools = (await offered(session)).tools
     if skills is None:
         skills = await default_skills(session, agent_id, await published_items(session))
     order = {name: position for position, name in enumerate(skills)}

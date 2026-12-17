@@ -5,6 +5,8 @@ server fetches `GET /api/catalog/published` every few seconds (with its ETag) an
 it gets. Every backend, tool and app has a draft, which the admins edit, and the published spec,
 which the MCP server gets. Publishing checks the draft and reports all problems at once. An app
 is a page an MCP host shows a tool's result in; a tool names its app as it names its backend.
+A tool without a backend calls nothing: it only opens its app, which gets the tool's arguments
+and fetches what it shows by calling the tools the app lists (`tools`).
 
 How the routes are written (as in projects.py):
 - Reading needs a signed-in user; every change needs a catalog admin (CatalogAdminDep): a user
@@ -267,7 +269,7 @@ def tool_problems(spec: ToolSpec) -> list[dict[str, str]]:
     arguments = set(properties) if isinstance(properties, dict) else set()
 
     # The path's placeholders are plain names already (ToolSpec checks it on save).
-    for parameter in PATH_PLACEHOLDER.findall(spec.path):
+    for parameter in PATH_PLACEHOLDER.findall(spec.path or ""):
         if parameter not in arguments:
             problems.append(problem("path", f"{{{parameter}}} is not a property of input_schema."))
     templates = {"query": spec.query, "body": spec.body, "headers": spec.headers} | {
@@ -311,7 +313,37 @@ def tool_problems(spec: ToolSpec) -> list[dict[str, str]]:
             f"{AGENT_DESCRIPTION_MAX:,} for a tool. Shorten it."
         )
         problems.append(problem(filled[-1] if filled else "description", message))
-    return problems + classification_problems(spec)
+    return problems + call_problems(spec) + classification_problems(spec)
+
+
+def call_problems(spec: ToolSpec) -> list[dict[str, str]]:
+    """A tool with a backend has a method and a path. A tool without one opens its app and makes
+    no call, so it names the app and none of the call's fields is filled."""
+    problems = []
+    if spec.backend is not None:
+        if spec.method is None:
+            problems.append(problem("method", "Choose the HTTP method."))
+        if spec.path is None:
+            problems.append(problem("path", "The path is empty."))
+        return problems
+
+    if spec.app is None:
+        problems.append(problem("app", "A tool without a backend opens an app: choose it."))
+    filled = {
+        "method": spec.method is not None,
+        "path": spec.path is not None,
+        "mode": spec.mode != "rest",
+        "sse": spec.sse is not None,
+        "query": bool(spec.query),
+        "body": spec.body is not None,
+        "headers": bool(spec.headers),
+        "select": spec.select is not None,
+        "errors": bool(spec.errors),
+    }
+    for field, is_filled in filled.items():
+        if is_filled:
+            problems.append(problem(field, "Only with a backend: a tool without one makes no call."))
+    return problems
 
 
 def classification_problems(spec: ToolSpec) -> list[dict[str, str]]:
@@ -344,7 +376,9 @@ async def tool_backend_problems(
 ) -> list[dict[str, str]]:
     """The tool's backend exists and is published. On publish its row stays locked (FOR SHARE)
     until the publish commits, so nobody unpublishes or deletes it meanwhile; a check that
-    stores nothing (lock=False) only looks."""
+    stores nothing (lock=False) only looks. A tool without a backend has nothing to check."""
+    if spec.backend is None:
+        return []
     query = select(CatalogBackend.published).where(CatalogBackend.name == spec.backend)
     backend = await session.execute(query.with_for_update(read=True) if lock else query)
     row = backend.one_or_none()
@@ -368,6 +402,25 @@ async def tool_app_problems(
     if app.published is None:
         return [problem("app", f"The app {spec.app} is not published.")]
     return []
+
+
+async def app_tool_problems(session: AsyncSession, spec: AppSpec) -> list[dict[str, str]]:
+    """The tools the app's page may call exist and are published. Not locked: a tool that is
+    unpublished later is not served, so the page just cannot call it."""
+    if not spec.tools:
+        return []
+    rows = await session.execute(
+        select(CatalogTool.name, CatalogTool.published).where(CatalogTool.name.in_(spec.tools))
+    )
+    # Tool name -> whether it is published, for the listed tools that exist.
+    is_published = {name: published_spec is not None for name, published_spec in rows}
+    problems = []
+    for name in spec.tools:
+        if name not in is_published:
+            problems.append(problem("tools", f"The tool {name} does not exist."))
+        elif not is_published[name]:
+            problems.append(problem("tools", f"The tool {name} is not published."))
+    return problems
 
 
 def served_specs[S: (BackendSpec, ToolSpec, AppSpec)](
@@ -483,7 +536,7 @@ async def catalog_register(
 ) -> Response:
     """Every tool and skill the agents get, in the shape of the governance template
     (app/register.py), as YAML or JSON. Made from what is published: nobody writes it."""
-    _, tools = await offered(session)
+    tools = (await offered(session)).tools
     document = register.build(tools, await published_bundles(session), settings.catalog.sensitivity_levels)
     if output == "json":
         return Response(json.dumps(document, indent=2, ensure_ascii=False), media_type="application/json")
@@ -561,6 +614,7 @@ async def publish(kind: KindName, name: Name, admin: CatalogAdminDep, session: S
         )
     elif isinstance(spec, AppSpec):
         problems += host_problems("html_url", spec.html_url)
+        problems += await app_tool_problems(session, spec)
     if spec is None or problems:
         raise invalid(problems)
 
@@ -685,9 +739,19 @@ def openapi_tool(body: OpenApiToolIn) -> OpenApiTool:
     return result
 
 
-async def offered(session: AsyncSession) -> tuple[list[BackendSpec], list[ToolSpec]]:
-    """What the agents are offered: every published and enabled backend, and every published
-    and enabled tool whose backend is among them, both by name."""
+class Offered(NamedTuple):
+    """What offered() returns: read it as `offered.tools`, or unpack all three."""
+
+    backends: list[BackendSpec]
+    tools: list[ToolSpec]
+    apps: list[AppSpec]
+
+
+async def offered(session: AsyncSession) -> Offered:
+    """What the agents are offered, each by name: every published and enabled backend and app,
+    and every published and enabled tool whose backend is among them. A tool without a backend
+    only opens its app, so it is offered when its app is. A tool with a backend whose app is not
+    among the apps is still offered: the MCP server serves it without its app."""
     backend_rows = await session.execute(
         select(CatalogBackend.name, CatalogBackend.published)
         .where(CatalogBackend.published.is_not(None))
@@ -698,25 +762,28 @@ async def offered(session: AsyncSession) -> tuple[list[BackendSpec], list[ToolSp
         .where(CatalogTool.published.is_not(None))
         .order_by(CatalogTool.name)
     )
-    backends = served_specs(BackendSpec, "backend", backend_rows.all())
-    # A tool without its backend would fail in the MCP server, so it is left out too: its
-    # backend is disabled, or its backend's row is invalid.
-    backend_names = {backend.name for backend in backends}
-    tools = [
-        tool for tool in served_specs(ToolSpec, "tool", tool_rows.all()) if tool.backend in backend_names
-    ]
-    return backends, tools
-
-
-async def offered_apps(session: AsyncSession) -> list[AppSpec]:
-    """Every published and enabled app, by name. A tool whose app is not among them is still
-    offered: the MCP server serves it without its app."""
-    rows = await session.execute(
+    app_rows = await session.execute(
         select(CatalogApp.name, CatalogApp.published)
         .where(CatalogApp.published.is_not(None))
         .order_by(CatalogApp.name)
     )
-    return served_specs(AppSpec, "app", rows.all())
+    backends = served_specs(BackendSpec, "backend", backend_rows.all())
+    apps = served_specs(AppSpec, "app", app_rows.all())
+    backend_names = {backend.name for backend in backends}
+    app_names = {app.name for app in apps}
+
+    # The MCP server would skip the others, so they are left out here too, and the register and
+    # the agents' prompt never name them.
+    tools = []
+    for tool in served_specs(ToolSpec, "tool", tool_rows.all()):
+        if tool.backend is None:
+            # It calls nothing and only opens its app: without the app it has nothing to show.
+            if tool.app in app_names:
+                tools.append(tool)
+        elif tool.backend in backend_names:
+            # Its backend is offered (not disabled, its row not invalid), so its call can work.
+            tools.append(tool)
+    return Offered(backends, tools, apps)
 
 
 @published_router.get("/published", dependencies=[Depends(get_catalog_reader)])
@@ -724,17 +791,17 @@ async def published_catalog(
     session: SessionDep, response: Response, if_none_match: Annotated[str | None, Header()] = None
 ) -> PublishedCatalog:
     """What the MCP server serves: every published and enabled backend and app, and every
-    published and enabled tool whose backend is among them. A tool comes as the MCP server runs
-    it (ServedTool): its description is the finished text the agent reads. `context` is
+    published and enabled tool whose backend is among them (a tool without a backend: whose
+    app is among them). A tool comes as the MCP server runs it (ServedTool): its description is
+    the finished text the agent reads. `context` is
     catalog.context: the context variables the MCP server fills in from the user's token.
 
     `version` is a hash of the content, so it changes with every publish or unpublish that
     changes what the MCP server gets, and stays when nothing did. It is also the ETag: with
     `If-None-Match: <the ETag>` the answer is 304 without a body.
     """
-    backends, specs = await offered(session)
+    backends, specs, apps = await offered(session)
     tools = [spec.served() for spec in specs]
-    apps = await offered_apps(session)
     context = [
         ContextVariableSpec.model_validate(variable.model_dump()) for variable in settings.catalog.context
     ]

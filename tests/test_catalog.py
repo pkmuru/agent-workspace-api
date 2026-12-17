@@ -720,6 +720,101 @@ def test_a_tool_without_an_app_keeps_its_json(api):
     assert "app" not in api.post("/api/catalog/tools/check", json=TOOL).json()["served"]
 
 
+# A tool without a backend: it calls nothing and only opens its app, which gets its arguments.
+SHOW_TOOL = {
+    "name": "order",
+    "group": "show",
+    "description": "Show the user one order in the order card.",
+    "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+    "app": "order_card",
+    "action_type": "READ",
+}
+
+
+def test_a_tool_without_a_backend_opens_its_app(api, sign):
+    saved = save(api, "tools", "show_order", SHOW_TOOL)
+    assert not {"backend", "method", "path"} & set(saved["draft"])  # left out: the tool keeps its JSON
+    assert problems(publish(api, "tools", "show_order")) == {("app", "The app order_card does not exist.")}
+    save(api, "apps", "order_card", APP)
+    published_ok(api, "apps", "order_card")
+    published_ok(api, "tools", "show_order")
+
+    catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert [(t["group"], t["name"], t["app"]) for t in catalog["tools"]] == [("show", "order", "order_card")]
+    assert not {"backend", "method", "path"} & set(catalog["tools"][0])
+    assert [t["name"] for t in api.get("/api/catalog/register?format=json").json()["tools"]] == ["show_order"]
+
+    # Without its app it has nothing to show, so the MCP server would skip it: the feed leaves it
+    # out, and so do the register and the agents' prompt. (Its app cannot be unpublished: 409.)
+    save(api, "apps", "order_card", APP | {"enabled": False})
+    published_ok(api, "apps", "order_card")
+    catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert (catalog["tools"], catalog["apps"]) == ([], [])
+    assert api.get("/api/catalog/register?format=json").json()["tools"] == []
+
+
+def test_a_tool_names_its_app_without_a_backend_and_a_call_with_one(api):
+    save(api, "apps", "order_card", APP)
+    published_ok(api, "apps", "order_card")
+    save(api, "tools", "show_order", {k: v for k, v in SHOW_TOOL.items() if k != "app"})
+    assert problems(publish(api, "tools", "show_order")) == {
+        ("app", "A tool without a backend opens an app: choose it.")
+    }
+    call = {
+        "method": "GET",
+        "path": "/orders",
+        "mode": "sse",
+        "query": {"status": "open"},
+        "body": {},
+        "headers": {"Accept": "application/json"},
+        "select": "id",
+        "errors": [{"status": 404, "message": "No such order."}],
+    }
+    save(api, "tools", "show_order", SHOW_TOOL | call)
+    response = publish(api, "tools", "show_order")
+    assert fields(response) == ["body", "errors", "headers", "method", "mode", "path", "query", "select"]
+    assert {message for _, message in problems(response)} == {
+        "Only with a backend: a tool without one makes no call."
+    }
+    check = api.post("/api/catalog/tools/check", json=SHOW_TOOL | {"path": "/orders"}).json()
+    assert check["problems"] == [
+        {"field": "path", "message": "Only with a backend: a tool without one makes no call."}
+    ]
+
+    # With a backend, the call needs its method and path.
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+    save(api, "tools", "orders_get", {k: v for k, v in TOOL.items() if k not in ("method", "path")})
+    assert problems(publish(api, "tools", "orders_get")) == {
+        ("method", "Choose the HTTP method."),
+        ("path", "The path is empty."),
+    }
+
+
+def test_an_app_lists_the_published_tools_its_page_may_call(api, sign):
+    assert "tools" not in save(api, "apps", "order_card", APP | {"tools": []})["draft"]  # left out when empty
+    save(api, "apps", "order_card", APP | {"tools": ["orders_get", "orders_list"]})
+    assert problems(publish(api, "apps", "order_card")) == {
+        ("tools", "The tool orders_get does not exist."),
+        ("tools", "The tool orders_list does not exist."),
+    }
+    save(api, "backends", "orders", BACKEND)
+    published_ok(api, "backends", "orders")
+    save(api, "tools", "orders_get", TOOL)
+    assert ("tools", "The tool orders_get is not published.") in problems(publish(api, "apps", "order_card"))
+
+    published_ok(api, "tools", "orders_get")
+    save(api, "apps", "order_card", APP | {"tools": ["orders_get"]})
+    assert published_ok(api, "apps", "order_card")["published"]["tools"] == ["orders_get"]
+    catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
+    assert catalog["apps"][0]["tools"] == ["orders_get"]
+
+    # Checked on save: tool names, and at most 20 of them.
+    assert put(api, "apps", "order_card", APP | {"tools": ["Orders Get"]}).status_code == 422
+    too_many = [f"orders_{n}" for n in range(21)]
+    assert put(api, "apps", "order_card", APP | {"tools": too_many}).status_code == 422
+
+
 def test_revisions_and_restore(api):
     save(api, "backends", "orders", BACKEND)
     published_ok(api, "backends", "orders")
@@ -990,13 +1085,18 @@ def test_publishing_the_example_records_serves_the_same_documents(api, sign):
     for backend in example["backends"]:
         save(api, "backends", backend["name"], backend)
         published_ok(api, "backends", backend["name"])
+    # A tool needs its app published, and an app the tools it lists: the apps go first without
+    # their tools, and get them once the tools are published.
     for app in example["apps"]:
-        save(api, "apps", app["name"], app)
+        save(api, "apps", app["name"], {key: value for key, value in app.items() if key != "tools"})
         published_ok(api, "apps", app["name"])
     for tool in example["tools"]:
         name = f"{tool['group']}_{tool['name']}"
         # A served tool is also a tool an author could have written, once it says what it does.
         save(api, "tools", name, tool | {"action_type": "READ"})
         published_ok(api, "tools", name)
+    for app in example["apps"]:
+        save(api, "apps", app["name"], app)
+        published_ok(api, "apps", app["name"])
     catalog = api.get("/api/catalog/published", headers=bearer(sign())).json()
     assert catalog | {"version": "example"} == example

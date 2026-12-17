@@ -257,6 +257,11 @@ def empty(value: str) -> bool:
     return value == ""
 
 
+def none_listed(value: list[Any]) -> bool:
+    """For Field(exclude_if=...): leaves a list out of the JSON while it is empty."""
+    return not value
+
+
 # ---- A tool: what an author writes (ToolSpec) and what the MCP server runs (ServedTool) ---------
 #
 # A model picks tools by their name, description and argument schema only, and MCP has no field
@@ -309,8 +314,9 @@ PATH_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class ServedTool(Spec):
-    """A tool as the MCP server runs it, and as GET /published sends it: one call to a backend.
-    The agent sees it as `<group>_<name>`, with `description` exactly as written here.
+    """A tool as the MCP server runs it, and as GET /published sends it: one call to a backend,
+    or none: a tool without a backend only opens its app, which gets the tool's arguments. The
+    agent sees it as `<group>_<name>`, with `description` exactly as written here.
 
     Made by ToolSpec.served(); never stored. It is the contract with the MCP server, which keeps
     a read-side copy (src/staat_mcp/catalog/specs.py) and refuses fields it does not know: a new
@@ -325,9 +331,23 @@ class ServedTool(Spec):
         default={"type": "object", "properties": {}},
         description='JSON Schema of the arguments, with "type": "object".',
     )
-    backend: CatalogName
-    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
-    path: str = Field(description="Starts with /, relative to the backend's base_url; may hold {argument}s.")
+    # The call. All three are left out of the JSON when unset, as a tool without a backend has
+    # them; a tool with a backend needs a method and a path (checked on publish).
+    backend: CatalogName | None = Field(
+        default=None,
+        exclude_if=unset,
+        description="The backend it calls. None: the tool calls nothing and only opens its app "
+        "(`app`, then required), which gets the tool's arguments.",
+    )
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"] | None = Field(
+        default=None, exclude_if=unset, description="Needed with a backend."
+    )
+    path: str | None = Field(
+        default=None,
+        exclude_if=unset,
+        description="Starts with /, relative to the backend's base_url; may hold {argument}s. Needed "
+        "with a backend.",
+    )
     mode: Literal["rest", "sse"] = "rest"
     sse: SseSpec | None = Field(default=None, description="Only with mode sse.")
     query: dict[str, JsonValue] | None = Field(
@@ -344,7 +364,8 @@ class ServedTool(Spec):
     app: CatalogName | None = Field(
         default=None,
         exclude_if=unset,
-        description="The app (AppSpec) a host shows the result in; it must be published. None: text only.",
+        description="The app (AppSpec) a host shows the result in; it must be published. None: text "
+        "only. Required for a tool without a backend.",
     )
 
     @field_validator("input_schema")
@@ -356,7 +377,9 @@ class ServedTool(Spec):
 
     @field_validator("path")
     @classmethod
-    def path_with_plain_placeholders(cls, value: str) -> str:
+    def path_with_plain_placeholders(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
         if not value.startswith("/"):
             raise ValueError("must start with /")
         rest = PATH_PLACEHOLDER.sub("", value)
@@ -455,10 +478,13 @@ class ToolSpec(ServedTool):
 #
 # The page is built and hosted by agent-workspace-ui (apps/staat-mcp-apps); the record says where
 # it is. The MCP server serves it as the resource ui://staat/<name>, fetching the HTML from
-# html_url, and gives each tool whose `app` names it `_meta.ui.resourceUri`.
+# html_url, and gives each tool whose `app` names it `_meta.ui.resourceUri`. A tool without a
+# backend only opens its app; the page then gets its data by calling the tools its app lists
+# (`tools`) through the host.
 
 APP_TITLE_MAX = 100
 APP_DESCRIPTION_MAX = 1024
+APP_TOOLS_MAX = 20
 AppDisplay = Literal["inline", "drawer"]
 
 
@@ -487,6 +513,15 @@ class AppSpec(Spec):
         exclude_if=inline,
         description="Where a chat shows the app at first: inline, in the conversation where the tool "
         "was called, or drawer, in the panel beside it. The user can move it either way.",
+    )
+    # Left out of the JSON while empty, for the same reason as display.
+    tools: list[CatalogName] = Field(
+        default=[],
+        max_length=APP_TOOLS_MAX,
+        exclude_if=none_listed,
+        description="The tools (as the agent names them, <group>_<name>) the app's page may call "
+        "through the chat, as the user. They must be published. The page may also call the tools "
+        "that open the app, without listing them.",
     )
 
 

@@ -113,7 +113,7 @@ wrong and where. The input is not sent back, because a skill can be megabytes.
 | `POST /api/catalog/{kind}/{name}/revisions/{version}/restore` | **Admin.** That revision becomes the draft (also of a deleted entry); publish it to serve it |
 | `POST /api/catalog/openapi/operations` `{spec}` | **Admin.** The endpoints of an OpenAPI 3 spec (JSON or YAML text, at most 5 MB): `{title, version, server, security, suggestedBackend, operations: [{id, method, path, operationId, summary, tags, deprecated, toolName, unsupported}]}`. Nothing is stored. A spec it cannot read: 422 with the reason |
 | `POST /api/catalog/openapi/tool` `{spec, operation, backend}` | **Admin.** One endpoint (`operation`: its `id`, `GET /orders/{id}`) as `{tool: ToolSpec, warnings}`, naming `backend`, which need not exist yet. Nothing is stored; the web app saves it with `PUT /api/catalog/tools/{name}`. Unknown or unsupported endpoint: 422 |
-| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools, apps}`: what is published and enabled (a tool only with its backend). A tool comes as a `ServedTool`: its description is the finished text the agent reads. `ETag`; 304 to a matching `If-None-Match` |
+| `GET /api/catalog/published` | Any valid token for this API: a user's, or the **MCP server's** app-only token. `{version, backends, tools, apps, context}`: what is published and enabled (a tool only with its backend; a tool without a backend only with its app). A tool comes as a `ServedTool`: its description is the finished text the agent reads. `ETag`; 304 to a matching `If-None-Match` |
 | `GET /api/skills` | `{items: [{name, description, tools, state, publishedRevision, updatedBy, updatedByName, updatedAt, publishedBy, publishedByName, publishedAt}]}`, by name; without instructions and files. `description` and `tools` are the draft's |
 | `GET /api/skills/{name}` | One skill: the list's fields plus `draft` and `published` (both `SkillSpec`; `published` is `null` when not published). 404 |
 | `PUT /api/skills/{name}` `SkillSpec` | **Admin.** Creates the skill or replaces its draft. The path and the spec must name the same; only shape and sizes are checked (422) |
@@ -220,7 +220,8 @@ tests/                   tests/data/catalog.example.json: the catalog contract, 
 
 The MCP server (`staat-mcp`) serves two kinds of tools to agents: its own, written in Python,
 and the **catalog** tools, which are data stored here. A catalog tool is one call to a
-backend (`GET /orders/{order_id}`, or a POST whose answer streams back as Server-Sent Events).
+backend (`GET /orders/{order_id}`, or a POST whose answer streams back as Server-Sent Events),
+or none: a tool without a backend only opens its [app](#apps).
 This API stores, checks, publishes and keeps the history of backends, tools and
 [apps](#apps); it never runs a tool. The MCP server fetches `GET /api/catalog/published` every
 few seconds and serves what it gets, without a restart.
@@ -245,14 +246,16 @@ has none), for the web app to show.
   `api_key_ref` (the **name** of a secret the MCP server holds; no secret is ever stored here),
   `headers`, timeouts, `endpoints` (for the MCP server's Python tools), `probe_path`, `enabled`.
 - Tool: `name`, `group`, `description`, `annotations`, `enabled`, `input_schema` (JSON Schema),
-  `backend`, `method`, `path` (with `{argument}`s), `mode` (`rest`, `sse`) and `sse`,
+  `backend`, `method`, `path` (with `{argument}`s; the three are left out of the JSON when
+  unset, as a tool without a backend has them), `mode` (`rest`, `sse`) and `sse`,
   `query`/`body`/`headers` templates (`"${args.x}"` is the argument x, `"${context.x}"` the
   [context variable](#context-variables) x), `select` (JMESPath),
   `errors` (`{status, contains, message}`). And the fields only its author and the register
   need: the sections `use_when`, `not_for`, `prerequisites` and `output`, and the
   classification `sensitivity` and `action_type`. Each is left out of the stored JSON when empty.
   Last, `app`: the [app](#apps) a host shows the result in, left out when the tool has none.
-- App: `name`, `title`, `description`, `html_url`, `enabled`, `display` (`inline` or `drawer`).
+- App: `name`, `title`, `description`, `html_url`, `enabled`, `display` (`inline` or `drawer`),
+  `tools` (the tools its page may call; left out when empty).
 
 **What is stored and what is served.** A `ToolSpec` is what an author writes and what is stored.
 The MCP server gets a `ServedTool`, which `ToolSpec.served()` makes from it:
@@ -269,7 +272,7 @@ The MCP server gets a `ServedTool`, which `ToolSpec.served()` makes from it:
 with the text it gets, and the web app shows "What the agent sees" from
 `POST /api/catalog/tools/check`; neither has a rule of its own. So a new section, or another
 order, is a change here alone. `tests/data/catalog.example.json` shows a whole `/published`
-answer with a REST and an SSE tool; the MCP server's tests read the same document, so the two
+answer with a REST and an SSE tool and a tool without a backend; the MCP server's tests read the same document, so the two
 sides cannot drift apart unnoticed.
 
 A model picks tools by their name, description and argument schema only; MCP has no field for
@@ -328,7 +331,12 @@ tool can be saved. Publishing checks the rest and answers 422 with every problem
 
 - backend: the host of `base_url` is in `catalog.allowed_hosts` (only when that list is not
   empty); `obo` and `app` have scopes; `api_key` has `api_key_ref`.
-- tool: its backend exists and is published; `input_schema` is a valid JSON Schema; `select`
+- app: the host of `html_url` is in `catalog.allowed_hosts` (when set); every tool in `tools`
+  exists and is published.
+- tool: with a backend, it has a `method` and a `path`, and its backend exists and is published;
+  without one, it names its `app` and none of the call's fields is filled (`method`, `path`,
+  `query`, `body`, `headers`, `select`, `errors`, `sse`, a `mode` other than `rest`);
+  `input_schema` is a valid JSON Schema; `select`
   is a valid JMESPath expression; every `{x}` in `path` and every `${args.x}` in the templates
   (`query`, `body`, `headers`, `errors[].message`) is a property of `input_schema`, and every
   `${context.x}` is in `catalog.context`; no value of `query`, `body` or `headers` holds a
@@ -473,8 +481,9 @@ The page is built and hosted by agent-workspace-ui (`apps/staat-mcp-apps`, one f
 the app record says where it is and what a host calls it:
 
 ```json
-{"name": "hello", "title": "Hello", "description": "Shows the greeting of the hello_greet tool.",
- "html_url": "https://<apps host>/hello/index.html", "enabled": true}
+{"name": "contacts", "title": "Contacts", "description": "A contacts browser.",
+ "html_url": "https://<apps host>/contacts/index.html", "enabled": true,
+ "display": "drawer", "tools": ["contacts_search"]}
 ```
 
 - `display` says where a chat shows the app at first: `inline` (the default, left out of the
@@ -484,17 +493,32 @@ the app record says where it is and what a host calls it:
 - A tool shows its result in an app when its `app` names one. Publishing the tool needs the app
   published, and an app that a tool uses can be neither unpublished nor deleted (409), as for
   backends.
+- **A tool without a backend** calls nothing: it only opens its app (`app` is then required),
+  and its answer is its arguments, which the page gets. That keeps data and UI apart, so the
+  agent composes them: it calls a data tool (with a backend, without an app) when it needs the
+  data for its own answer, and a tool that opens an app when the user should see something. Such
+  a tool is offered only while its app is: with its app disabled, `GET /published`, the register
+  and the agents' prompt leave it out.
+- **`tools`**: the tools the app's page may call through the chat, as the user (for example the
+  data tools it shows), by the name the agent sees. Publishing the app needs each of them
+  published. The page may also call the tools that open the app, without listing them. The MCP
+  server passes the list on to hosts as `_meta["staat/tools"]` on the resource; our chat refuses
+  a page's call to any other tool. An app should not list a tool that names it: neither could be
+  published first (it needs no listing anyway).
 - `GET /published` sends the published, enabled apps as `apps`. The MCP server serves each one as
   the resource `ui://staat/<name>`, with the HTML it fetches from `html_url`, and gives each tool
-  that names it `_meta.ui.resourceUri`. A tool whose app is disabled is still served, without it.
+  that names it `_meta.ui.resourceUri`. A tool with a backend whose app is disabled is still
+  served, without it.
 - On publish, the host of `html_url` must be in `catalog.allowed_hosts` when that is set. The
   page's scripts, styles and fonts load from its own origin, which the MCP server allows in the
   page's content security policy.
 - A redeploy of the pages needs no publish: the MCP server fetches the HTML again after
   `catalog.refresh_seconds`. Publish again only when the URL, title or description changes.
-- `sql/seed_catalog_hello_app.sql` publishes the sample: the app `hello`, the tool `hello_greet`
-  shown in it, and its backend `demo` (staat-mcp's local mock backend). `sql/seed_catalog_contacts_app.sql`
-  publishes the second sample, an app shown in the drawer: `contacts`, linked to `contacts_search`.
+- `sql/seed_catalog_hello_app.sql` publishes the sample: the app `hello` and the tool
+  `hello_greet` that opens it, without a backend (the page needs only the name).
+  `sql/seed_catalog_contacts_app.sql` publishes the second sample, an app shown in the drawer
+  that gets its own data: `contacts`, opened by `show_contacts` (no backend), whose page calls
+  `contacts_search` (its `tools`). `contacts_search` stays a data tool without an app.
 
 ### The register
 
